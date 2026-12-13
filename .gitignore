@@ -22,3 +22,11 @@ Thumbs.db
 
 *.log
 *.tmp
+
+# Development dependencies
+node_modules/
+
+# Playwright generated files
+test-results/
+playwright-report/
+playwright/.cache/
