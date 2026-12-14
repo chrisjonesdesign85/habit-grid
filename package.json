@@ -1,0 +1,28 @@
+{
+  "name": "habit-grid",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs",
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chrisjonesdesign85/habit-grid.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/chrisjonesdesign85/habit-grid/issues"
+  },
+  "homepage": "https://github.com/chrisjonesdesign85/habit-grid#readme",
+  "devDependencies": {
+    "@playwright/test": "^1.66.0"
+  }
+}
