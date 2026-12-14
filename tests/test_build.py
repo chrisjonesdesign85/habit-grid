@@ -14,7 +14,10 @@ class BuildTests(unittest.TestCase):
         output = build().read_bytes()
         self.assertNotIn(b"@@STYLE@@", output)
         self.assertNotIn(b"@@SCRIPT@@", output)
-        self.assertIn((ROOT / "src/styles/core.css").read_bytes(), output)
+        self.assertIn(
+            (ROOT / "src/styles/core.css").read_bytes().replace(b"\r\n", b"\n"),
+            output,
+        )
         self.assertIn(assemble_script(), output)
     def test_javascript_syntax(self):
         with tempfile.TemporaryDirectory() as folder:
