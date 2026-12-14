@@ -30,15 +30,23 @@ SCRIPT_ORDER = (
     'src/js/core/scope-end.js',
 )
 
+def read_source(path):
+    return (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
+
+
 def assemble_script():
-    return b"".join((ROOT / path).read_bytes() for path in SCRIPT_ORDER)
+    return b"".join(read_source(path) for path in SCRIPT_ORDER)
 
 def build():
-    html = (ROOT / "src/index.html").read_bytes()
+    html = read_source("src/index.html")
     for token, source in [(b"@@STYLE@@", "src/styles/core.css"), (b"@@SCRIPT@@", "src/js/app.js")]:
         if html.count(token) != 1:
             raise ValueError(f"Expected exactly one {token!r} placeholder")
-        html = html.replace(token, assemble_script() if token == b"@@SCRIPT@@" else (ROOT / source).read_bytes(), 1)
+        html = html.replace(
+            token,
+            assemble_script() if token == b"@@SCRIPT@@" else read_source(source),
+            1,
+        )
     output = ROOT / "dist/habit-grid.html"
     output.parent.mkdir(exist_ok=True)
     output.write_bytes(html)
