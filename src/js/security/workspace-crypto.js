@@ -14,4 +14,44 @@ function metadata(o){return {salt:o.salt,password:o.password,...(o.recovery?{rec
 async function decryptLive(o,key){return dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:un64live(o.iv),additionalData:liveAAD},key,un64live(o.ciphertext)))}
 async function sealLive(raw,key=liveCryptoKey,meta=liveMeta){let iv=random(12);let ct=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:liveAAD},key,enc.encode(raw));return JSON.stringify({format:'habit-grid-unified',version:2,iterations:600000,...meta,iv:b64live(iv),ciphertext:b64live(ct)})}
 async function openLive(raw,pass,forLink=false){let o=parseLive(raw);if(JSON.stringify(metadata(o))===JSON.stringify(liveMeta))return decryptLive(o,liveCryptoKey);if(!forLink)throw Error('Workspace security settings differ; reconnect using the current credentials');let key=await unwrapLive(o.password,await deriveLive(pass,un64live(o.salt)),'HG-PASSWORD-v2'),plain=await decryptLive(o,key);linkMeta={key,meta:metadata(o)};return plain}
-function queueLive(raw,key=liveKeyName){const cryptoKey=liveCryptoKey,meta=liveMeta;livePending++;liveQueue=liveQueue.catch(()=>{}).then(async()=>{try{localStorage.setItem(key,await sealLive(raw,cryptoKey,meta));if(key===liveKeyName){liveFailed=false;document.getElementById('storageStatus').textContent='Workspace saved locally · encrypted'}}catch(e){liveFailed=true;document.getElementById('storageStatus').textContent='Encrypted local save failed · '+e.message}finally{livePending--}});return liveQueue}
+function queueLive(raw, key = liveKeyName) {
+    const cryptoKey = liveCryptoKey;
+    const meta = liveMeta;
+
+    livePending++;
+
+    liveQueue = liveQueue.catch(() => {}).then(async () => {
+        try {
+            localStorage.setItem(
+                key,
+                await sealLive(raw, cryptoKey, meta)
+            );
+
+            if (key === liveKeyName) {
+                liveFailed = false;
+
+                document.getElementById(
+                    'storageStatus'
+                ).textContent =
+                    'Workspace saved locally · encrypted';
+            }
+
+            return true;
+
+        } catch (e) {
+            liveFailed = true;
+
+            document.getElementById(
+                'storageStatus'
+            ).textContent =
+                'Encrypted local save failed · ' + e.message;
+
+            return false;
+
+        } finally {
+            livePending--;
+        }
+    });
+
+    return liveQueue;
+}

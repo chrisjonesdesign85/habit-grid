@@ -40,3 +40,23 @@ test('unsupported envelope version is rejected',()=>assert.throws(()=>api.parseL
 test('invalid nonce size is rejected',()=>assert.throws(()=>api.parseLive(JSON.stringify({...envelope,iv:api.b64live(api.random(8))})),/Not a supported/));
 test('queued storage writes encrypt content and preserve latest write',async()=>{const a=api.queueLive(plain),b=api.queueLive(plain+' latest');await Promise.all([a,b]);const raw=storage.get('habit-grid-unified-v2');assert.ok(!raw.includes('SYNTHETIC_PRIVATE_MARKER'));assert.equal(await api.decryptLive(api.parseLive(raw),key),plain+' latest');assert.equal(api.state().pending,0);assert.equal(api.state().failed,false)});
 test('storage failure is flagged and subsequent successful save clears it',async()=>{const old=storage.get('habit-grid-unified-v2');failWrite=true;try{await api.queueLive(plain);assert.equal(api.state().failed,true);assert.equal(api.state().pending,0);assert.equal(storage.get('habit-grid-unified-v2'),old)}finally{failWrite=false}await api.queueLive(plain);assert.equal(api.state().failed,false)});
+
+test('save queue returns true after successful storage', async () => {
+    const result = await api.queueLive(plain);
+
+    assert.equal(result, true);
+});
+
+test('save queue returns false after storage failure', async () => {
+    failWrite = true;
+
+    try {
+        const result = await api.queueLive(plain);
+
+        assert.equal(result, false);
+    } finally {
+        failWrite = false;
+    }
+
+    await api.queueLive(plain);
+});
