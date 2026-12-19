@@ -6,7 +6,46 @@ let conflictDisk=null;
 function downloadRaw(raw,filename){let u=URL.createObjectURL(new Blob([raw],{type:'application/json'}));let a=el('a');a.href=u;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
 async function openConflict(){if(!handle||busy)return;try{if(!await flushJournal())throw Error('Journal save failed');conflictDisk=await readFile(handle);$('conflictInfo').textContent='Linked file: '+handle.name+' · choose one complete version.';conflictDialog.showModal()}catch(e){status('Conflict review failed: '+e.message)}}
 $('conflictLocalBackup').onclick=async()=>downloadRaw(liveMode?await sealLive(snapshot()):snapshot(),'habit-grid-conflict-local.json');$('conflictDiskBackup').onclick=async()=>downloadRaw(liveMode?await sealLive(conflictDisk):conflictDisk,'habit-grid-conflict-linked.json');$('conflictCancel').onclick=()=>conflictDialog.close();
-async function resolveConflict(useLocal){if(busy||!handle)return;busy=true;try{if(!await flushJournal())throw Error('Journal save failed');if(await readFile(handle)!==conflictDisk)throw Error('Linked file changed again. Close and reopen conflict review.');if(!confirm('Replace the '+(useLocal?'linked':'local')+' version? Download both copies first.'))return;if(!takeSnapshot('Before conflict resolution'))throw Error('Local backup failed');if(useLocal){if(await readFile(handle)!==conflictDisk)throw Error("Linked file changed during confirmation. Reopen conflict review.");let raw=snapshot(),w=await handle.createWritable();await w.write(liveMode?await sealLive(raw):raw);await w.close();baseline=raw}else{lockJournal(true);data=JSON.parse(conflictDisk);adoptCalendar(data);normalizeCalendar();localSave();baseline=conflictDisk;render()}blocked=false;dirty=snapshot()!==baseline;await remember();conflictDialog.close();status('Conflict resolved · selected version retained');}catch(e){$('conflictInfo').textContent=e.message}finally{busy=false}}
+async function resolveConflict(useLocal) {
+    if (busy || workspaceLocking || !handle) return;
+    busy = true;
+    const release = holdWorkspaceTransition();
+    const h = handle, reviewed = conflictDisk;
+    try {
+        if (!await flushJournal()) throw Error('Journal save failed');
+        if (await readFile(h) !== reviewed) throw Error('Linked file changed again. Close and reopen conflict review.');
+        if (!confirm('Replace the '+(useLocal?'linked':'local')+' version? Download both copies first.')) return;
+        const verify = async () => {
+            if (await readFile(h) !== reviewed) throw Error('Linked file changed during confirmation. Reopen conflict review.');
+        };
+        if (useLocal) {
+            await checkpointBeforeReplace();
+            const raw = snapshot();
+            const encrypted = liveMode ? await sealLive(raw) : raw;
+            await verify();
+            if (liveMode) assertCurrentStorageRevision();
+            await writeLinkedFile(h, encrypted, async () => {
+                await verify();
+                if (liveMode) assertCurrentStorageRevision();
+            });
+            baseline=raw;
+        } else {
+            await replaceActiveWorkspace(reviewed, null, verify);
+            baseline=reviewed;
+            render();
+        }
+        blocked=false;
+        dirty=snapshot()!==baseline;
+        await remember();
+        conflictDialog.close();
+        status('Conflict resolved · selected version retained');
+    } catch(e) {
+        $('conflictInfo').textContent=e.message;
+    } finally {
+        release();
+        busy=false;
+    }
+}
 $('conflictUseDisk').onclick=()=>resolveConflict(false);$('conflictUseLocal').onclick=()=>resolveConflict(true);
 const originalSyncClick=$('syncNow').onclick;$('syncNow').onclick=()=>blocked?openConflict():originalSyncClick();
 const resolveButton=btn('Resolve conflict',openConflict);$('syncNow').after(resolveButton);resolveButton.hidden=true;setInterval(()=>{resolveButton.hidden=!blocked},500);

@@ -38,7 +38,100 @@ dialog label.recovery-toggle span{flex:1;min-width:0}
 (async function(){
 'use strict';
 const liveKeyName='habit-grid-unified-v2';
-let liveMode=true,livePass=null,liveCryptoKey=null,liveQueue=Promise.resolve(),livePending=0,liveFailed=false,liveInitial=null,liveSnaps=[],liveMeta=null,linkMeta=null;
+let liveMode=true,liveCryptoKey=null,liveQueue=Promise.resolve(),livePending=0,liveFailed=false,liveInitial=null,liveSnaps=[],liveMeta=null,linkMeta=null;
+// Each unlocked page remembers the exact encrypted browser revision it opened.
+// Cooperating tabs serialize storage writes with Web Locks when supported.
+let liveStorageRevision;
+function assertCurrentStorageRevision() {
+    if (liveStorageRevision !== undefined &&
+        localStorage.getItem(liveKeyName) !== liveStorageRevision) {
+        throw Error('Another tab changed this workspace. Export your in-memory backup and reload.');
+    }
+}
+async function withWorkspaceStorageLock(operation) {
+    let entered = false;
+    try {
+        if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+            return await navigator.locks.request(liveKeyName, {mode:'exclusive'}, () => {
+                entered = true;
+                return operation();
+            });
+        }
+    } catch (error) {
+        // Some file:// contexts expose the API but disallow acquiring locks.
+        // Never retry a callback that may already have changed storage.
+        if (entered || !['SecurityError','NotSupportedError'].includes(error.name)) throw error;
+    }
+    return operation();
+}
+// A small write-ahead marker makes key replacement recoverable after interruption.
+// The archive contains the original encrypted records, never plaintext.
+const transitionKey = liveKeyName + '-transition-v1';
+const snapshotStorageKey = liveKeyName + '-snapshots';
+async function encryptedRevisionDigest(value) {
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+function readTransitionArchive(key) {
+    if (typeof key !== 'string' || !key.startsWith(liveKeyName + '-archive-') ||
+        !/^[0-9a-f-]{36}$/i.test(key.slice((liveKeyName + '-archive-').length))) {
+        throw Error('Invalid workspace transition archive reference');
+    }
+    const raw = localStorage.getItem(key);
+    if (!raw) throw Error('Workspace transition archive missing. Original records were not removed.');
+    const record = JSON.parse(raw);
+    if (record?.version !== 1 ||
+        !(record.workspace === null || typeof record.workspace === 'string') ||
+        !(record.snapshots === null || typeof record.snapshots === 'string')) {
+        throw Error('Invalid workspace transition archive');
+    }
+    return {raw, record};
+}
+function finishTransitionCleanup(markerRaw, archiveRaw, archiveKey, record, current) {
+    if (localStorage.getItem(transitionKey) !== markerRaw ||
+        localStorage.getItem(archiveKey) !== archiveRaw ||
+        localStorage.getItem(liveKeyName) !== current) {
+        throw Error('Workspace transition changed concurrently. Reload before retrying.');
+    }
+    const snapshots = localStorage.getItem(snapshotStorageKey);
+    // Never delete a snapshot collection that was not preserved in this archive.
+    if (snapshots !== null && snapshots !== record.snapshots) {
+        throw Error('Unexpected snapshots during recovery. Existing records retained.');
+    }
+    if (snapshots !== null) localStorage.removeItem(snapshotStorageKey);
+    localStorage.removeItem(transitionKey);
+}
+async function reconcileWorkspaceTransitionLocked() {
+    const markerRaw = localStorage.getItem(transitionKey);
+    if (markerRaw === null) return 'none';
+    const marker = JSON.parse(markerRaw);
+    if (marker?.version !== 1 || !/^[0-9a-f]{64}$/.test(marker.newDigest)) {
+        throw Error('Invalid workspace transition marker. Existing records retained.');
+    }
+    const {raw: archiveRaw, record} = readTransitionArchive(marker.archiveKey);
+    const current = localStorage.getItem(liveKeyName);
+    if (current === record.workspace) {
+        // Primary write never happened. Leave the original records untouched.
+        if (localStorage.getItem(snapshotStorageKey) !== record.snapshots) {
+            throw Error('Unexpected snapshots after interrupted replacement. Existing records retained.');
+        }
+        if (localStorage.getItem(transitionKey) !== markerRaw ||
+            localStorage.getItem(marker.archiveKey) !== archiveRaw ||
+            localStorage.getItem(liveKeyName) !== current) {
+            throw Error('Workspace transition changed concurrently. Retry recovery.');
+        }
+        localStorage.removeItem(transitionKey);
+        return 'aborted';
+    }
+    if (current === null || await encryptedRevisionDigest(current) !== marker.newDigest) {
+        throw Error('Unrecognized workspace after interrupted replacement. Existing records retained.');
+    }
+    finishTransitionCleanup(markerRaw, archiveRaw, marker.archiveKey, record, current);
+    return 'committed';
+}
+async function reconcileWorkspaceTransition() {
+    return withWorkspaceStorageLock(reconcileWorkspaceTransitionLocked);
+}
 const enc=new TextEncoder(),dec=new TextDecoder(),liveAAD=enc.encode('HABIT-GRID-LIVE-v2');
 const b64live=a=>{let u=new Uint8Array(a),s='';for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode(...u.subarray(i,i+8192));return btoa(s)},un64live=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
 const random=n=>crypto.getRandomValues(new Uint8Array(n));
@@ -48,31 +141,134 @@ async function unwrapLive(record,wrapper,label){let raw=await crypto.subtle.decr
 async function passwordMeta(key,pass){let salt=random(16);return {salt:b64live(salt),password:await wrapLive(key,await deriveLive(pass,salt),'HG-PASSWORD-v2')}}
 async function recoveryWrapper(secret){return crypto.subtle.importKey('raw',secret,'AES-GCM',false,['encrypt','decrypt'])}
 function recoveryBytes(t){let c=t.trim().replace(/[\s-]/g,'');if(!/^[a-f0-9]{64}$/i.test(c))throw Error('Invalid recovery key');return Uint8Array.from(c.match(/../g),x=>parseInt(x,16))}
-function parseLive(raw){let o=JSON.parse(raw);if(o?.format!=='habit-grid-unified'||o.version!==2||o.iterations!==600000||typeof o.ciphertext!=='string'||o.ciphertext.length>80000000||un64live(o.salt).length!==16||un64live(o.iv).length!==12)throw Error('Not a supported unified workspace file');return o}
+// Reject oversized or malformed envelopes before allocating decoded buffers.
+const LIVE_MAX_CIPHERTEXT = 80000000;
+const LIVE_MAX_FILE = LIVE_MAX_CIPHERTEXT + 4096;
+function canonicalBase64(value, length) {
+    return typeof value === 'string' &&
+        value.length === length &&
+        /^[A-Za-z0-9+/]+={0,2}$/.test(value) &&
+        b64live(un64live(value)) === value;
+}
+function validLiveWrapper(value) {
+    return value && typeof value === 'object' && !Array.isArray(value) &&
+        canonicalBase64(value.iv, 16) && canonicalBase64(value.wrapped, 64);
+}
+function parseLive(raw) {
+    if (typeof raw !== 'string' || raw.length > LIVE_MAX_FILE) {
+        throw Error('Not a supported unified workspace file: size limit exceeded');
+    }
+    const o = JSON.parse(raw);
+    if (o?.format !== 'habit-grid-unified' || o.version !== 2 ||
+        o.iterations !== 600000 || !canonicalBase64(o.salt, 24) ||
+        !/^[A-Za-z0-9+/]{22}==$/.test(o.salt) ||
+        !canonicalBase64(o.iv, 16) || !validLiveWrapper(o.password) ||
+        (Object.hasOwn(o, 'recovery') && !validLiveWrapper(o.recovery)) ||
+        typeof o.ciphertext !== 'string' || o.ciphertext.length < 24 ||
+        o.ciphertext.length > LIVE_MAX_CIPHERTEXT ||
+        o.ciphertext.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(o.ciphertext)) {
+        throw Error('Not a supported unified workspace file');
+    }
+    return o;
+}
+async function readEncryptedFile(file) {
+    if (file.size > LIVE_MAX_FILE) throw Error('Encrypted workspace file too large');
+    return file.text();
+}
 function metadata(o){return {salt:o.salt,password:o.password,...(o.recovery?{recovery:o.recovery}:{})}}
 async function decryptLive(o,key){return dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:un64live(o.iv),additionalData:liveAAD},key,un64live(o.ciphertext)))}
 async function sealLive(raw,key=liveCryptoKey,meta=liveMeta){let iv=random(12);let ct=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:liveAAD},key,enc.encode(raw));return JSON.stringify({format:'habit-grid-unified',version:2,iterations:600000,...meta,iv:b64live(iv),ciphertext:b64live(ct)})}
-async function openLive(raw,pass,forLink=false){let o=parseLive(raw);if(JSON.stringify(metadata(o))===JSON.stringify(liveMeta))return decryptLive(o,liveCryptoKey);if(!forLink)throw Error('Workspace security settings differ; reconnect using the current credentials');let key=await unwrapLive(o.password,await deriveLive(pass,un64live(o.salt)),'HG-PASSWORD-v2'),plain=await decryptLive(o,key);linkMeta={key,meta:metadata(o)};return plain}
-function queueLive(raw, key = liveKeyName) {
-    const cryptoKey = liveCryptoKey;
-    const meta = liveMeta;
+// Ask only when opening a workspace with different encryption metadata.
+// Never retain the startup passphrase in a global variable.
+function requestWorkspacePassphrase() {
+    return new Promise((resolve, reject) => {
+        const dialog = document.createElement('dialog');
+        dialog.innerHTML = '<form><h2>Unlock selected workspace</h2><p class="small">This file uses different security settings. Enter its passphrase to continue.</p><label>Passphrase <input type="password" autocomplete="off" required></label><div class="actions"><button type="submit">Unlock file</button><button type="button">Cancel</button></div></form>';
+        const input = dialog.querySelector('input');
+        const finish = (value, error) => {
+            input.value = '';
+            dialog.close();
+            dialog.remove();
+            if (error) reject(error); else resolve(value);
+        };
+        const cancel = () => finish(null, new DOMException('Cancelled', 'AbortError'));
+        dialog.querySelector('form').onsubmit = event => {
+            event.preventDefault();
+            finish(input.value);
+        };
+        dialog.querySelector('[type=button]').onclick = cancel;
+        dialog.addEventListener('cancel', event => { event.preventDefault(); cancel(); });
+        document.body.append(dialog);
+        dialog.showModal();
+    });
+}
+async function openLive(raw, pass, forLink = false) {
+    const o = parseLive(raw);
+    if (JSON.stringify(metadata(o)) === JSON.stringify(liveMeta)) return decryptLive(o, liveCryptoKey);
+    if (!forLink) throw Error('Workspace security settings differ; reconnect using the current credentials');
+    const supplied = pass ?? await requestWorkspacePassphrase();
+    const key = await unwrapLive(o.password, await deriveLive(supplied, un64live(o.salt)), 'HG-PASSWORD-v2');
+    const plain = await decryptLive(o, key);
+    linkMeta = {key, meta:metadata(o)};
+    return plain;
+}
+function queueLive(
+    raw,
+    key = liveKeyName,
+    cryptoKey = liveCryptoKey,
+    meta = liveMeta,
+    beforeWrite = null,
+    archiveKey = null
+) {
 
     livePending++;
 
     liveQueue = liveQueue.catch(() => {}).then(async () => {
         try {
-            localStorage.setItem(
-                key,
-                await sealLive(raw, cryptoKey, meta)
-            );
+            const encrypted = await sealLive(raw, cryptoKey, meta);
+            const newDigest = archiveKey ? await encryptedRevisionDigest(encrypted) : null;
+            let cleanupError = null;
+            await withWorkspaceStorageLock(async () => {
+                assertCurrentStorageRevision();
+                if (localStorage.getItem(transitionKey) !== null) await reconcileWorkspaceTransitionLocked();
+                assertCurrentStorageRevision();
+                if (beforeWrite) beforeWrite();
+                let transition = null;
+                if (archiveKey) {
+                    if (key !== liveKeyName) throw Error('Invalid archived replacement target');
+                    const {raw: archiveRaw, record} = readTransitionArchive(archiveKey);
+                    if (localStorage.getItem(liveKeyName) !== record.workspace ||
+                        localStorage.getItem(snapshotStorageKey) !== record.snapshots) {
+                        throw Error('Workspace changed after preservation. Retry replacement.');
+                    }
+                    const markerRaw = JSON.stringify({version:1, archiveKey, newDigest});
+                    localStorage.setItem(transitionKey, markerRaw);
+                    if (localStorage.getItem(transitionKey) !== markerRaw) {
+                        throw Error('Workspace transition marker verification failed');
+                    }
+                    transition = {markerRaw, archiveRaw, record};
+                }
+                // Primary commit follows durable preservation and intent.
+                localStorage.setItem(key, encrypted);
+                if (key === liveKeyName) liveStorageRevision = encrypted;
+                if (transition) {
+                    try {
+                        finishTransitionCleanup(transition.markerRaw, transition.archiveRaw, archiveKey, transition.record, encrypted);
+                    } catch (error) {
+                        // The primary write already succeeded. Return success to commit
+                        // the new key in memory; the marker prevents a destructive retry.
+                        cleanupError = error;
+                    }
+                }
+            });
 
             if (key === liveKeyName) {
-                liveFailed = false;
-
-                document.getElementById(
-                    'storageStatus'
-                ).textContent =
-                    'Workspace saved locally · encrypted';
+                liveFailed = !!cleanupError;
+                const node = document.getElementById('storageStatus');
+                if (node) node.textContent = cleanupError
+                    ? 'Workspace saved locally · encrypted · recovery cleanup pending. Reload to retry.'
+                    : 'Workspace saved locally · encrypted';
             }
 
             return true;
@@ -80,10 +276,8 @@ function queueLive(raw, key = liveKeyName) {
         } catch (e) {
             liveFailed = true;
 
-            document.getElementById(
-                'storageStatus'
-            ).textContent =
-                'Encrypted local save failed · ' + e.message;
+            const node = document.getElementById('storageStatus');
+            if (node) node.textContent = 'Encrypted local save failed · ' + e.message;
 
             return false;
 
@@ -93,32 +287,1357 @@ function queueLive(raw, key = liveKeyName) {
     });
 
     return liveQueue;
-}function startup(){return new Promise(resolve=>{let d=document.createElement('dialog');d.innerHTML="<form class=\"startup-form\"><div class=\"label\">IDENTITY / LOCAL WORKSPACE</div><h2>HABIT // GRID</h2><p>One passphrase protects your entire workspace.</p><label>Access mode<select id=\"startMode\"><option value=\"local\">Unlock local workspace</option><option value=\"file\">Open encrypted JSON file</option><option value=\"new\">Create new workspace</option><option value=\"recover\">Recover with key</option></select></label><label id=\"startFileRow\">Encrypted workspace file<input id=\"startData\" type=\"file\" accept=\".json\"></label><label><span id=\"startPassLabel\">Passphrase</span><input id=\"startPass\" type=\"password\" autocomplete=\"off\" required></label><label id=\"startConfirmRow\">Confirm new passphrase<input id=\"startConfirm\" type=\"password\" autocomplete=\"off\"></label><label class=\"recovery-toggle\"><input id=\"startReveal\" type=\"checkbox\"><span>Show passphrase</span></label><input id=\"startRecover\" type=\"checkbox\" hidden><div id=\"startRecoveryFields\"><p class=\"small\">Select your encrypted JSON file or use the local workspace, then enter your recovery key and a new passphrase.</p><label>Recovery key file<input id=\"startKey\" type=\"file\" accept=\".txt,text/plain\"></label><label>Or paste recovery key<input id=\"startText\" type=\"password\" autocomplete=\"off\"></label></div><p id=\"startError\" role=\"alert\"></p><button class=\"primary\" id=\"startSubmit\">Open workspace</button></form>";document.body.append(d);d.addEventListener('cancel',e=>e.preventDefault());let q=id=>d.querySelector('#'+id);let localExists=!!localStorage.getItem(liveKeyName);q('startMode').value=localExists?'local':'new';q('startMode').querySelector('[value=local]').disabled=!localExists;function updateMode(){let m=q('startMode').value,r=m==='recover',fresh=m==='new';q('startRecover').checked=r;q('startFileRow').hidden=!(m==='file'||r);q('startData').required=m==='file'||(r&&!localExists);if(m==='local'||fresh)q('startData').value='';q('startConfirmRow').hidden=!(fresh||r);q('startConfirm').required=fresh||r;q('startRecoveryFields').hidden=!r;q('startPassLabel').textContent=fresh||r?'New passphrase':'Passphrase';q('startPass').minLength=fresh||r?12:1;q('startConfirm').minLength=fresh||r?12:0;q('startSubmit').textContent=({local:'Unlock workspace',file:'Open encrypted file',new:'Create workspace',recover:'Recover workspace'})[m];q('startError').textContent=''}q('startMode').onchange=updateMode;q('startReveal').onchange=()=>{for(let id of ['startPass','startConfirm'])q(id).type=q('startReveal').checked?'text':'password'};updateMode();d.querySelector('form').onsubmit=async e=>{e.preventDefault();let button=d.querySelector('button');button.disabled=true;q('startError').textContent='Processing encrypted workspace…';try{let chosen=q('startMode').value;if(chosen==='new'&&localExists&&!confirm('Create a new workspace and replace the local browser copy? Existing files are not modified.'))throw Error('Cancelled');let file=q('startData').files[0],stored=chosen==='new'?null:file?await file.text():localStorage.getItem(liveKeyName),pass=q('startPass').value,recover=q('startRecover').checked;let key,meta,plain=null;if(stored){let o=parseLive(stored);if(recover){if(!o.recovery)throw Error('No recovery key configured for this file');if(pass!==q('startConfirm').value)throw Error('New passphrases do not match');let secret=recoveryBytes(q('startKey').files[0]?await q('startKey').files[0].text():q('startText').value);try{key=await unwrapLive(o.recovery,await recoveryWrapper(secret),'HG-RECOVERY-v2')}finally{secret.fill(0)}plain=await decryptLive(o,key);meta={...await passwordMeta(key,pass),recovery:o.recovery}}else{key=await unwrapLive(o.password,await deriveLive(pass,un64live(o.salt)),'HG-PASSWORD-v2');plain=await decryptLive(o,key);meta=metadata(o)}}else{if(recover)throw Error('Select an encrypted file to recover');if(pass!==q('startConfirm').value)throw Error('Passphrases do not match');key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},true,['encrypt','decrypt']);meta=await passwordMeta(key,pass)}liveCryptoKey=key;liveMeta=meta;livePass=pass;liveInitial=plain;let ss=localStorage.getItem(liveKeyName+'-snapshots');if(ss&&!file&&chosen!=='new'){try{liveSnaps=JSON.parse(await decryptLive(parseLive(ss),key))}catch{liveSnaps=[]}}if(file&&localStorage.getItem(liveKeyName)&&!confirm('Replace browser workspace with selected file? Existing linked files are not modified.'))throw Error('Cancelled');if(file||chosen==='new')localStorage.removeItem(liveKeyName+'-snapshots');d.close();d.remove();resolve()}catch(err){q('startError').textContent='Unable to open: '+err.message;button.disabled=false}};d.showModal()})}
-document.querySelector('main').style.display='none';await startup();document.querySelector('main').style.display='';
+}
 
-'use strict';const $=id=>document.getElementById(id),KEY='habit-grid-v1',months=Array.from({length:13},(_,i)=>new Date(2026,11+i,1)),keys=months.map(d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`),days=i=>new Date(months[i].getFullYear(),months[i].getMonth()+1,0).getDate(),name=i=>months[i].toLocaleDateString('en-US',{month:'long',year:'numeric'}),defaults=[['Wake up on time',25],['Drink water',28],['Exercise',14],['Read 20 minutes',25],['Meditate',20],['Cybersecurity study',20],['Hands-on lab',12],['Programming',15],['Creative project',12],['Journal',25],['Limit social media',25],['Sleep 7–8 hours',25]];const uid=()=>globalThis.crypto?.randomUUID?.()||Date.now().toString(36)+Math.random().toString(36).slice(2);function fresh(){let habits=defaults.map(([name,goal])=>({id:uid(),name,goal,log:{}}));return {version:1,months:Object.fromEntries(keys.map(k=>[k,{habits:JSON.parse(JSON.stringify(habits)),notes:{}}]))}}let data=fresh(),current=0,editing=null,timer;function validRecovery(r){return r&&r.version===1&&typeof r.iv==='string'&&/^[A-Za-z0-9+/]{16}$/.test(r.iv)&&typeof r.wrapped==='string'&&/^[A-Za-z0-9+/]{64}$/.test(r.wrapped)}function validVault(v){return v&&(!Object.prototype.hasOwnProperty.call(v,'recovery')||validRecovery(v.recovery))&&v.version===1&&v.iterations===600000&&typeof v.salt==='string'&&/^[A-Za-z0-9+/]{22}==$/.test(v.salt)&&typeof v.iv==='string'&&/^[A-Za-z0-9+/]{16}$/.test(v.iv)&&typeof v.ciphertext==='string'&&v.ciphertext.length>=24&&v.ciphertext.length<=20000000&&/^[A-Za-z0-9+/]+={0,2}$/.test(v.ciphertext)}function validExtras(x){if(!validTasks(x?.extras?.tasks))return false;if(x.extras===undefined)return true;let a=x.extras;if(a&&!validExpansion(a.expansion))return false;if(!a||typeof a!=='object'||Array.isArray(a))return false; if(a.missions!==undefined&&(!Array.isArray(a.missions)||!a.missions.every(m=>m&&typeof m.id==='string'&&typeof m.title==='string'&&typeof m.due==='string'&&typeof m.notes==='string'&&typeof m.archived==='boolean'&&Array.isArray(m.habits)&&m.habits.every(h=>typeof h==='string')&&Array.isArray(m.steps)&&m.steps.every(x=>x&&typeof x.id==='string'&&typeof x.text==='string'&&typeof x.done==='boolean'))))return false; if(a.vault!==undefined)return false;if(a.unifiedJournal!==undefined&&(!a.unifiedJournal||Array.isArray(a.unifiedJournal)||typeof a.unifiedJournal!=='object'||!Object.entries(a.unifiedJournal).every(([k,e])=>/^\d{4}-\d{2}-\d{2}$/.test(k)&&e&&typeof e.journal==='string'&&typeof e.win==='string'&&typeof e.category==='string'&&Array.isArray(e.tags)&&e.tags.every(t=>typeof t==='string'))))return false; if(a.theme!==undefined&&!['teal','amber','purple','mono'].includes(a.theme))return false; if(a.daily!==undefined&&(!a.daily||typeof a.daily!=='object'||Array.isArray(a.daily)||!Object.entries(a.daily).every(([k,v])=>/^\d{4}-\d{2}-\d{2}$/.test(k)&&v&&typeof v==='object'&&(!v.objectives||(Array.isArray(v.objectives)&&v.objectives.length===3&&v.objectives.every(o=>o&&typeof o.text==='string'&&typeof o.done==='boolean')))&&['journal','win'].every(q=>v[q]===undefined||typeof v[q]==='string'))))return false; if(a.sessions!==undefined&&(!Array.isArray(a.sessions)||!a.sessions.every(v=>v&&typeof v.date==='string'&&Number.isFinite(v.minutes)&&v.minutes>0&&typeof v.tag==='string'&&typeof v.id==='string')))return false;return true}function calendarKeys(x){let a=Object.keys(x.months).sort();if(a.length<13||a.length>241||a.some((k,i)=>{let d=new Date(2026,11+i,1);return k!==`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`}))throw Error("Invalid calendar range");return a}function adoptCalendar(x){let a=calendarKeys(x);keys.splice(0,keys.length,...a);months.splice(0,months.length,...a.map(k=>new Date(k+"-01T12:00:00")));}function validUnsafe(x){return x&&validExtras(x)&&x.version===1&&x.months&&calendarKeys(x).every((k,i)=>{let m=x.months[k];return m&&Array.isArray(m.habits)&&m.habits.length<=300&&new Set(m.habits.map(h=>h.id)).size===m.habits.length&&m.habits.every(h=>h&&typeof h.id==='string'&&typeof h.name==='string'&&h.name.length<=80&&h.name.trim()&&Number.isInteger(h.goal)&&h.goal>=1&&h.goal<=31&&(!h.start||(/^\d{4}-\d{2}-\d{2}$/.test(h.start)&&typeof h.start==='string'))&&(!h.schedule||(Array.isArray(h.schedule)&&h.schedule.length>0&&h.schedule.every(v=>Number.isInteger(v)&&v>=0&&v<=6)))&&h.log&&typeof h.log==='object'&&Object.entries(h.log).every(([d,s])=>/^\d+$/.test(d)&&+d>=1&&+d<=new Date(2026,12+i,0).getDate()&&[1,2,3,4].includes(s)))&&m.notes&&typeof m.notes==='object'&&Object.values(m.notes).every(v=>typeof v==='string')})}function valid(x){try{return !!validUnsafe(x)}catch{return false}}try{let saved=JSON.parse(liveMode?liveInitial:localStorage.getItem(KEY));if(valid(saved)){data=saved;adoptCalendar(data);}else if(saved!==null){if(liveMode)throw Error("Invalid encrypted workspace contents");$("storageStatus").textContent="Stored data failed validation. Export or recover the original browser data before making changes.";}let idx=keys.indexOf(new Date().toLocaleDateString('sv-SE').slice(0,7));if(idx>=0)current=idx}catch(e){throw Error('Stored workspace invalid; no replacement saved. '+e.message)}function localSave(){if(liveMode){queueLive(JSON.stringify(data));return}try{localStorage.setItem(KEY,JSON.stringify(data))}catch(e){$('storageStatus').textContent='Browser storage failed. Export a backup before closing this page.'}}function save(){localSave();changed();if(typeof updateOverview==='function')updateOverview();if(typeof autoSnapshot==='function')autoSnapshot();}function toast(s){$('toast').textContent=s;$('toast').classList.add('show');clearTimeout(timer);timer=setTimeout(()=>$('toast').classList.remove('show'),2400)}const month=()=>data.months[keys[current]],el=(tag,cls,txt)=>{let e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e},btn=(txt,fn,cls)=>{let b=el('button',cls,txt);b.type='button';b.onclick=fn;return b};const iso=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;const dateAt=(i,d)=>new Date(months[i].getFullYear(),months[i].getMonth(),d);const todayISO=()=>iso(new Date());const legacyStart='2026-12-11';const startFor=(h,i)=>h.start|| (i===0?legacyStart:keys[i]+'-01');const scheduleFor=h=>Array.isArray(h.schedule)?h.schedule:[0,1,2,3,4,5,6];function eligible(h,i,d){let date=dateAt(i,d),v=h.log[d]||0;return iso(date)<=todayISO()&&(iso(date)>=startFor(h,i)||v>0)&&v!==4&&(scheduleFor(h).includes(date.getDay())||v>0)}function stats(h,i=current,from=1,to=days(i)){let r={done:0,partial:0,missed:0,logged:0,opps:0};for(let d=from;d<=to;d++){if(!eligible(h,i,d))continue;r.opps++;let v=h.log[d];if(v===1)r.done++;if(v===2)r.partial++;if(v===3)r.missed++;}r.logged=r.done+r.partial+r.missed;r.score=r.opps?100*(r.done+r.partial*.5)/r.opps:null;return r}function total(m,i=current,from=1,to=days(i)){return m.habits.reduce((a,h)=>{let s=stats(h,i,from,to);for(let k of ['done','partial','missed','logged','opps'])a[k]+=s[k];return a},{done:0,partial:0,missed:0,logged:0,opps:0})}const rate=(s,k='opps')=>s[k]?100*(s.done+s.partial*.5)/s[k]:null;const fmt=n=>n===null?'—':Number(n.toFixed(1))+'%';const pct=s=>fmt(rate(s));function streak(h){let run=0,best=0;for(let i=0;i<=current;i++){let x=data.months[keys[i]].habits.find(v=>v.id===h.id);if(!x){run=0;continue}for(let d=1;d<=days(i);d++){if(!eligible(x,i,d))continue;if(x.log[d]===1){run++;best=Math.max(run,best)}else if(iso(dateAt(i,d))!==todayISO()||x.log[d])run=0;}}return [run,best]}function renderTabs(){ $('months').replaceChildren(...months.map((d,i)=>{let b=btn(d.toLocaleDateString('en-US',{month:'short',year:'2-digit'}),()=>switchMonth(i),i===current?'active':'');b.setAttribute('aria-current',i===current?'date':'false');return b}));$('monthJump').value=keys[current];$('monthJump').min=keys[0];$('monthJump').max=keys.at(-1);$('monthTitle').textContent=name(current);$('prev').disabled=current===0;$('next').disabled=current===keys.length-1}async function switchMonth(i){if(i<0||i>=keys.length)return;if(!await flushJournal()){toast('Save pending · month unchanged');return}current=i;selectedDate=keys[i]===todayISO().slice(0,7)?todayISO():keys[i]+'-01';render();$('grid').classList.remove('fade');void $('grid').offsetWidth;$('grid').classList.add('fade')}
+function archiveWorkspaceBeforeReplace() {
+    const workspace = localStorage.getItem(liveKeyName);
+
+    const snapshots = localStorage.getItem(
+        liveKeyName + '-snapshots'
+    );
+
+    if (workspace === null && snapshots === null) {
+        return null;
+    }
+
+    const archiveKey =
+        liveKeyName + '-archive-' + crypto.randomUUID();
+
+    const archive = JSON.stringify({
+        version: 1,
+        created: new Date().toISOString(),
+        workspace,
+        snapshots
+    });
+
+    localStorage.setItem(archiveKey, archive);
+
+    if (localStorage.getItem(archiveKey) !== archive) {
+    localStorage.removeItem(archiveKey);
+
+    throw Error('Workspace archive verification failed');
+}
+
+    return archiveKey;
+}
+function preserveWorkspaceBeforeReplace() {
+    archiveWorkspaceBeforeReplace();
+    return true;
+}
+
+function downloadEncryptedEnvelope(raw, filename) {
+    // Do not export unvalidated plaintext from encrypted-storage slots.
+    parseLive(raw);
+    const url = URL.createObjectURL(new Blob([raw],{type:'application/json'}));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url),1000);
+}
+function renderActiveRecoveryDownloads(container) {
+    container.replaceChildren();
+    for (const [key,label,suffix] of [
+        [liveKeyName,'Download current encrypted workspace','workspace'],
+        [snapshotStorageKey,'Download current encrypted snapshots','snapshots']
+    ]) {
+        if (localStorage.getItem(key) === null) continue;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.onclick = () => {
+            try { downloadEncryptedEnvelope(localStorage.getItem(key), 'habit-grid-recovery-'+suffix+'.json'); }
+            catch (error) { alert('Encrypted record cannot be exported: '+error.message); }
+        };
+        container.append(button);
+    }
+}
+
+function renderPreservedArchives(container) {
+    container.replaceChildren();
+    const archives = [];
+    for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key?.startsWith(liveKeyName + '-archive-')) continue;
+        try {
+            const record = JSON.parse(localStorage.getItem(key));
+            if (record?.version === 1) archives.push({key, record});
+        } catch {}
+    }
+    if (!archives.length) {
+        container.textContent = 'No preserved encrypted workspaces.';
+        return;
+    }
+    archives.sort((a,b) => String(b.record.created).localeCompare(String(a.record.created)));
+    for (const {key,record} of archives) {
+        const row = document.createElement('div');
+        row.className = 'backup-row';
+        const label = document.createElement('span');
+        label.textContent = new Date(record.created).toLocaleString();
+        row.append(label);
+        for (const [field,title] of [['workspace','Download workspace'],['snapshots','Download snapshot collection']]) {
+            if (!record[field]) continue;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = title;
+            button.onclick = () => {
+                try {
+                    downloadEncryptedEnvelope(record[field], 'habit-grid-archive-' + key.slice(-36) + '-' + field + '.json');
+                } catch (error) { alert('Archive cannot be exported: ' + error.message); }
+            };
+            row.append(button);
+        }
+        container.append(row);
+    }
+}
+
+
+function decodeSnapshotCollection(plain) {
+    const records = JSON.parse(plain);
+    if (!Array.isArray(records) || records.length > 7 || !records.every(x =>
+        x && typeof x.raw === 'string' && typeof x.reason === 'string' &&
+        typeof x.date === 'string' && Number.isFinite(Date.parse(x.date)))) {
+        throw Error('Invalid snapshot collection');
+    }
+    return records;
+}
+let startupReplacingWorkspace = false;
+let startupArchiveKey = null;
+
+function startup() {
+    return new Promise(resolve => {
+        const d = document.createElement('dialog');
+
+        d.innerHTML = `
+            <form class="startup-form">
+                <div class="label">
+                    IDENTITY / LOCAL WORKSPACE
+                </div>
+
+                <h2>HABIT // GRID</h2>
+
+                <p>
+                    One passphrase protects your entire workspace.
+                </p>
+
+                <label>
+                    Access mode
+
+                    <select id="startMode">
+                        <option value="local">
+                            Unlock local workspace
+                        </option>
+
+                        <option value="file">
+                            Open encrypted JSON file
+                        </option>
+
+                        <option value="new">
+                            Create new workspace
+                        </option>
+
+                        <option value="recover">
+                            Recover with key
+                        </option>
+                    </select>
+                </label>
+
+                <label id="startFileRow">
+                    Encrypted workspace file
+
+                    <input
+                        id="startData"
+                        type="file"
+                        accept=".json"
+                    >
+                </label>
+
+                <label>
+                    <span id="startPassLabel">
+                        Passphrase
+                    </span>
+
+                    <input
+                        id="startPass"
+                        type="password"
+                        autocomplete="off"
+                        required
+                    >
+                </label>
+
+                <label id="startConfirmRow">
+                    Confirm new passphrase
+
+                    <input
+                        id="startConfirm"
+                        type="password"
+                        autocomplete="off"
+                    >
+                </label>
+
+                <label class="recovery-toggle">
+                    <input
+                        id="startReveal"
+                        type="checkbox"
+                    >
+
+                    <span>Show passphrase</span>
+                </label>
+
+                <input
+                    id="startRecover"
+                    type="checkbox"
+                    hidden
+                >
+
+                <div id="startRecoveryFields">
+                    <p class="small">
+                        Select your encrypted JSON file or
+                        use the local workspace, then enter
+                        your recovery key and a new passphrase.
+                    </p>
+
+                    <label>
+                        Recovery key file
+
+                        <input
+                            id="startKey"
+                            type="file"
+                            accept=".txt,text/plain"
+                        >
+                    </label>
+
+                    <label>
+                        Or paste recovery key
+
+                        <input
+                            id="startText"
+                            type="password"
+                            autocomplete="off"
+                        >
+                    </label>
+                </div>
+
+                <p id="startError" role="alert"></p>
+
+                <button
+                    class="primary"
+                    id="startSubmit"
+                >
+                    Open workspace
+                </button>
+                <details>
+                    <summary>Preserved encrypted workspaces</summary>
+                    <p class="small">Download an archived workspace and open it using its original credentials. Snapshot collections are encrypted separately.</p>
+                    <div id="startArchives"></div>
+                    <p class="small">If unlock or recovery cannot complete, save the current encrypted records before attempting recovery in a separate browser profile.</p>
+                    <div class="actions" id="startActiveDownloads"></div>
+                </details>
+            </form>
+        `;
+
+        document.body.append(d);
+
+        d.addEventListener('cancel', e => {
+            e.preventDefault();
+        });
+
+        const q = id => d.querySelector('#' + id);
+
+        const localExists = !!localStorage.getItem(
+            liveKeyName
+        );
+
+        q('startMode').value =
+            localExists ? 'local' : 'new';
+
+        q('startMode')
+            .querySelector('[value=local]')
+            .disabled = !localExists;
+
+        // ----------------------------------------
+        // Access mode configuration
+        // ----------------------------------------
+
+        function updateMode() {
+            const m = q('startMode').value;
+            const r = m === 'recover';
+            const fresh = m === 'new';
+
+            q('startRecover').checked = r;
+
+            q('startFileRow').hidden =
+                !(m === 'file' || r);
+
+            q('startData').required =
+                m === 'file' || (r && !localExists);
+
+            if (m === 'local' || fresh) {
+                q('startData').value = '';
+            }
+
+            q('startConfirmRow').hidden =
+                !(fresh || r);
+
+            q('startConfirm').required =
+                fresh || r;
+
+            q('startRecoveryFields').hidden = !r;
+
+            q('startPassLabel').textContent =
+                fresh || r
+                    ? 'New passphrase'
+                    : 'Passphrase';
+
+            q('startPass').minLength =
+                fresh || r ? 12 : 1;
+
+            q('startConfirm').minLength =
+                fresh || r ? 12 : 0;
+
+            q('startSubmit').textContent = ({
+                local: 'Unlock workspace',
+                file: 'Open encrypted file',
+                new: 'Create workspace',
+                recover: 'Recover workspace'
+            })[m];
+
+            q('startError').textContent = '';
+        }
+
+        q('startMode').onchange = updateMode;
+
+        q('startReveal').onchange = () => {
+            for (const id of [
+                'startPass',
+                'startConfirm'
+            ]) {
+                q(id).type =
+                    q('startReveal').checked
+                        ? 'text'
+                        : 'password';
+            }
+        };
+
+        updateMode();
+        renderPreservedArchives(q('startArchives'));
+        renderActiveRecoveryDownloads(q('startActiveDownloads'));
+
+        // ----------------------------------------
+        // Workspace authentication
+        // ----------------------------------------
+
+        d.querySelector('form').onsubmit = async e => {
+            e.preventDefault();
+
+            const button = d.querySelector('button');
+
+            button.disabled = true;
+
+            q('startError').textContent =
+                'Processing encrypted workspace…';
+
+            try {
+                await reconcileWorkspaceTransition();
+                const chosen = q('startMode').value;
+                const originalStored = localStorage.getItem(liveKeyName);
+
+                if (
+                    chosen === 'new' &&
+                    localExists &&
+                    !confirm(
+                        'Create a new workspace and replace ' +
+                        'the local browser copy? Existing ' +
+                        'files are not modified.'
+                    )
+                ) {
+                    throw Error('Cancelled');
+                }
+
+                const file = q('startData').files[0];
+
+                const stored =
+                    chosen === 'new'
+                        ? null
+                        : file
+                            ? await readEncryptedFile(file)
+                            : originalStored;
+
+                const pass = q('startPass').value;
+
+                const recover =
+                    q('startRecover').checked;
+
+                if (chosen !== 'new' && !stored) throw Error('Encrypted workspace file is empty or missing');
+                if ((chosen === 'new' || recover) && pass.length < 12) throw Error('Use at least 12 characters for your new passphrase');
+
+                let key;
+                let meta;
+                let plain = null;
+
+                // --------------------------------
+                // Existing encrypted workspace
+                // --------------------------------
+
+                if (stored) {
+                    const o = parseLive(stored);
+
+                    if (recover) {
+                        if (!o.recovery) {
+                            throw Error(
+                                'No recovery key configured for this file'
+                            );
+                        }
+
+                        if (
+                            pass !==
+                            q('startConfirm').value
+                        ) {
+                            throw Error(
+                                'New passphrases do not match'
+                            );
+                        }
+
+                        if (q('startKey').files[0]?.size > 4096) throw Error('Recovery key file too large');
+                        const secret = recoveryBytes(
+                            q('startKey').files[0]
+                                ? await q('startKey')
+                                    .files[0].text()
+                                : q('startText').value
+                        );
+
+                        try {
+                            key = await unwrapLive(
+                                o.recovery,
+                                await recoveryWrapper(secret),
+                                'HG-RECOVERY-v2'
+                            );
+                        } finally {
+                            secret.fill(0);
+                        }
+
+                        plain = await decryptLive(o, key);
+
+                        meta = {
+                            ...await passwordMeta(key, pass),
+                            recovery: o.recovery
+                        };
+
+                    } else {
+                        key = await unwrapLive(
+                            o.password,
+                            await deriveLive(
+                                pass,
+                                un64live(o.salt)
+                            ),
+                            'HG-PASSWORD-v2'
+                        );
+
+                        plain = await decryptLive(o, key);
+
+                        meta = metadata(o);
+                    }
+
+                } else {
+
+                    // ----------------------------
+                    // New workspace
+                    // ----------------------------
+
+                    if (recover) {
+                        throw Error(
+                            'Select an encrypted file to recover'
+                        );
+                    }
+
+                    if (
+                        pass !== q('startConfirm').value
+                    ) {
+                        throw Error(
+                            'Passphrases do not match'
+                        );
+                    }
+
+                    key = await crypto.subtle.generateKey(
+                        {
+                            name: 'AES-GCM',
+                            length: 256
+                        },
+                        true,
+                        ['encrypt', 'decrypt']
+                    );
+
+                    meta = await passwordMeta(
+                        key,
+                        pass
+                    );
+                }
+
+                // --------------------------------
+                // Initialize workspace state
+                // --------------------------------
+
+                let pendingSnapshots = [];
+
+                const ss = localStorage.getItem(
+                 liveKeyName + '-snapshots'
+);
+
+if (
+    ss !== null &&
+    !file &&
+    chosen !== 'new'
+) {
+    try {
+        pendingSnapshots = decodeSnapshotCollection(
+            await decryptLive(parseLive(ss), key)
+        );
+
+    } catch (err) {
+        throw Error(
+            'Unable to load encrypted snapshots. ' +
+            'Existing records have been preserved. ' +
+            err.message
+        );
+    }
+}
+
+                // --------------------------------
+                // Workspace replacement
+                // --------------------------------
+
+                if (
+                    file &&
+                    localStorage.getItem(liveKeyName) &&
+                    !confirm(
+                        'Replace browser workspace with ' +
+                        'selected file? Existing linked ' +
+                        'files are not modified.'
+                    )
+                ) {
+                    throw Error('Cancelled');
+                }
+
+                if (localStorage.getItem(liveKeyName) !== originalStored) throw Error('Workspace changed in another tab. Retry unlock.');
+                if (file || chosen === 'new') {
+                    startupArchiveKey = archiveWorkspaceBeforeReplace();
+                    startupReplacingWorkspace = true;
+                }
+
+                // Finalize authenticated startup state.
+
+                liveStorageRevision = originalStored;
+                liveCryptoKey = key;
+                liveMeta = meta;
+                liveInitial = plain;
+                liveSnaps = pendingSnapshots;
+
+                // --------------------------------
+                // Complete startup
+                // --------------------------------
+
+                d.close();
+                d.remove();
+
+                resolve();
+
+            } catch (err) {
+                q('startError').textContent =
+                    'Unable to open: ' + err.message;
+
+                button.disabled = false;
+            }
+        };
+
+        d.showModal();
+    });
+}
+
+// ----------------------------------------
+// Application startup gate
+// ----------------------------------------
+
+document.querySelector('main').style.display = 'none';
+
+await startup();"use strict";
+const $ = (id) => document.getElementById(id),
+  KEY = "habit-grid-v1",
+  months = Array.from({ length: 13 }, (_, i) => new Date(2026, 11 + i, 1)),
+  keys = months.map(
+    (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`,
+  ),
+  days = (i) =>
+    new Date(months[i].getFullYear(), months[i].getMonth() + 1, 0).getDate(),
+  name = (i) =>
+    months[i].toLocaleDateString("en-US", { month: "long", year: "numeric" }),
+  defaults = [
+    ["Wake up on time", 25],
+    ["Drink water", 28],
+    ["Exercise", 14],
+    ["Read 20 minutes", 25],
+    ["Meditate", 20],
+    ["Cybersecurity study", 20],
+    ["Hands-on lab", 12],
+    ["Programming", 15],
+    ["Creative project", 12],
+    ["Journal", 25],
+    ["Limit social media", 25],
+    ["Sleep 7–8 hours", 25],
+  ];
+const uid = () =>
+  globalThis.crypto?.randomUUID?.() ||
+  Date.now().toString(36) + Math.random().toString(36).slice(2);
+function fresh() {
+  let habits = defaults.map(([name, goal]) => ({
+    id: uid(),
+    name,
+    goal,
+    log: {},
+  }));
+  return {
+    version: 1,
+    months: Object.fromEntries(
+      keys.map((k) => [
+        k,
+        { habits: JSON.parse(JSON.stringify(habits)), notes: {} },
+      ]),
+    ),
+  };
+}
+let data = fresh(),
+  current = 0,
+  editing = null,
+  timer;
+function validRecovery(r) {
+  return (
+    r &&
+    r.version === 1 &&
+    typeof r.iv === "string" &&
+    /^[A-Za-z0-9+/]{16}$/.test(r.iv) &&
+    typeof r.wrapped === "string" &&
+    /^[A-Za-z0-9+/]{64}$/.test(r.wrapped)
+  );
+}
+function validVault(v) {
+  return (
+    v &&
+    (!Object.prototype.hasOwnProperty.call(v, "recovery") ||
+      validRecovery(v.recovery)) &&
+    v.version === 1 &&
+    v.iterations === 600000 &&
+    typeof v.salt === "string" &&
+    /^[A-Za-z0-9+/]{22}==$/.test(v.salt) &&
+    typeof v.iv === "string" &&
+    /^[A-Za-z0-9+/]{16}$/.test(v.iv) &&
+    typeof v.ciphertext === "string" &&
+    v.ciphertext.length >= 24 &&
+    v.ciphertext.length <= 20000000 &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(v.ciphertext)
+  );
+}
+function validExtras(x) {
+  if (!validTasks(x?.extras?.tasks)) return false;
+  if (x.extras === undefined) return true;
+  let a = x.extras;
+  if (a && !validExpansion(a.expansion)) return false;
+  if (!a || typeof a !== "object" || Array.isArray(a)) return false;
+  if (
+    a.missions !== undefined &&
+    (!Array.isArray(a.missions) ||
+      !a.missions.every(
+        (m) =>
+          m &&
+          typeof m.id === "string" &&
+          typeof m.title === "string" &&
+          typeof m.due === "string" &&
+          typeof m.notes === "string" &&
+          typeof m.archived === "boolean" &&
+          Array.isArray(m.habits) &&
+          m.habits.every((h) => typeof h === "string") &&
+          Array.isArray(m.steps) &&
+          m.steps.every(
+            (x) =>
+              x &&
+              typeof x.id === "string" &&
+              typeof x.text === "string" &&
+              typeof x.done === "boolean",
+          ),
+      ))
+  )
+    return false;
+  if (a.vault !== undefined) return false;
+  if (
+    a.unifiedJournal !== undefined &&
+    (!a.unifiedJournal ||
+      Array.isArray(a.unifiedJournal) ||
+      typeof a.unifiedJournal !== "object" ||
+      !Object.entries(a.unifiedJournal).every(
+        ([k, e]) =>
+          /^\d{4}-\d{2}-\d{2}$/.test(k) &&
+          e &&
+          typeof e.journal === "string" &&
+          typeof e.win === "string" &&
+          typeof e.category === "string" &&
+          Array.isArray(e.tags) &&
+          e.tags.every((t) => typeof t === "string"),
+      ))
+  )
+    return false;
+  if (
+    a.theme !== undefined &&
+    !["teal", "amber", "purple", "mono"].includes(a.theme)
+  )
+    return false;
+  if (
+    a.daily !== undefined &&
+    (!a.daily ||
+      typeof a.daily !== "object" ||
+      Array.isArray(a.daily) ||
+      !Object.entries(a.daily).every(
+        ([k, v]) =>
+          /^\d{4}-\d{2}-\d{2}$/.test(k) &&
+          v &&
+          typeof v === "object" &&
+          (!v.objectives ||
+            (Array.isArray(v.objectives) &&
+              v.objectives.length === 3 &&
+              v.objectives.every(
+                (o) =>
+                  o &&
+                  typeof o.text === "string" &&
+                  typeof o.done === "boolean",
+              ))) &&
+          ["journal", "win"].every(
+            (q) => v[q] === undefined || typeof v[q] === "string",
+          ),
+      ))
+  )
+    return false;
+  if (
+    a.sessions !== undefined &&
+    (!Array.isArray(a.sessions) ||
+      !a.sessions.every(
+        (v) =>
+          v &&
+          typeof v.date === "string" &&
+          Number.isFinite(v.minutes) &&
+          v.minutes > 0 &&
+          typeof v.tag === "string" &&
+          typeof v.id === "string",
+      ))
+  )
+    return false;
+  return true;
+}
+function calendarKeys(x) {
+  let a = Object.keys(x.months).sort();
+  if (
+    a.length < 13 ||
+    a.length > 241 ||
+    a.some((k, i) => {
+      let d = new Date(2026, 11 + i, 1);
+      return (
+        k !== `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`
+      );
+    })
+  )
+    throw Error("Invalid calendar range");
+  return a;
+}
+function adoptCalendar(x) {
+  let a = calendarKeys(x);
+  keys.splice(0, keys.length, ...a);
+  months.splice(
+    0,
+    months.length,
+    ...a.map((k) => new Date(k + "-01T12:00:00")),
+  );
+}
+
+function prepareWorkspaceReplacement(raw) {
+  // Parse incoming workspace independently.
+  const incoming = JSON.parse(raw);
+
+  // Reject invalid application data.
+  if (!valid(incoming)) {
+    throw Error("Invalid replacement workspace");
+  }
+
+  // Prepare calendar information without
+  // modifying the active calendar.
+  const incomingKeys = calendarKeys(incoming);
+
+  const incomingMonths = incomingKeys.map((k) => new Date(k + "-01T12:00:00"));
+
+  // Calculate the replacement calendar selection
+  // without modifying global selection state.
+  const selection = prepareCalendarSelection(
+    incomingKeys,
+    current,
+    selectedDate,
+    reviewDate,
+  );
+
+  return {
+    data: incoming,
+    raw: JSON.stringify(incoming),
+    keys: incomingKeys,
+    months: incomingMonths,
+    current: selection.current,
+    selectedDate: selection.selectedDate,
+    reviewDate: selection.reviewDate,
+  };
+}
+
+function commitWorkspaceReplacement(prepared) {
+  data = prepared.data;
+
+  keys.splice(0, keys.length, ...prepared.keys);
+
+  months.splice(0, months.length, ...prepared.months);
+
+  current = prepared.current;
+  selectedDate = prepared.selectedDate;
+  reviewDate = prepared.reviewDate;
+}
+
+async function persistWorkspaceReplacement(
+    prepared,
+    cryptoKey = liveCryptoKey,
+    meta = liveMeta,
+    beforeWrite = null,
+    archiveKey = null
+) {
+    if (liveMode) {
+        const saved = await queueLive(
+            prepared.raw,
+            liveKeyName,
+            cryptoKey,
+            meta,
+            beforeWrite,
+            archiveKey
+        );
+
+        if (saved !== true) {
+            throw Error(
+                'Replacement workspace persistence failed'
+            );
+        }
+
+        return true;
+    }
+
+    try {
+        if (beforeWrite) beforeWrite();
+        localStorage.setItem(
+            KEY,
+            prepared.raw
+        );
+
+        return true;
+
+    } catch (e) {
+        throw Error(
+            'Replacement workspace persistence failed: ' +
+            e.message
+        );
+    }
+}
+
+function validUnsafe(x) {
+  return (
+    x &&
+    validExtras(x) &&
+    x.version === 1 &&
+    x.months &&
+    calendarKeys(x).every((k, i) => {
+      let m = x.months[k];
+      return (
+        m &&
+        Array.isArray(m.habits) &&
+        m.habits.length <= 300 &&
+        new Set(m.habits.map((h) => h.id)).size === m.habits.length &&
+        m.habits.every(
+          (h) =>
+            h &&
+            typeof h.id === "string" &&
+            typeof h.name === "string" &&
+            h.name.length <= 80 &&
+            h.name.trim() &&
+            Number.isInteger(h.goal) &&
+            h.goal >= 1 &&
+            h.goal <= 31 &&
+            (!h.start ||
+              (/^\d{4}-\d{2}-\d{2}$/.test(h.start) &&
+                typeof h.start === "string")) &&
+            (!h.schedule ||
+              (Array.isArray(h.schedule) &&
+                h.schedule.length > 0 &&
+                h.schedule.every(
+                  (v) => Number.isInteger(v) && v >= 0 && v <= 6,
+                ))) &&
+            h.log &&
+            typeof h.log === "object" &&
+            Object.entries(h.log).every(
+              ([d, s]) =>
+                /^\d+$/.test(d) &&
+                +d >= 1 &&
+                +d <= new Date(2026, 12 + i, 0).getDate() &&
+                [1, 2, 3, 4].includes(s),
+            ),
+        ) &&
+        m.notes &&
+        typeof m.notes === "object" &&
+        Object.values(m.notes).every((v) => typeof v === "string")
+      );
+    })
+  );
+}
+function valid(x) {
+  try {
+    return !!validUnsafe(x);
+  } catch {
+    return false;
+  }
+}
+try {
+  let saved = JSON.parse(liveMode ? liveInitial : localStorage.getItem(KEY));
+  if (valid(saved)) {
+    data = saved;
+    adoptCalendar(data);
+  } else if (saved !== null) {
+    if (liveMode) throw Error("Invalid encrypted workspace contents");
+    $("storageStatus").textContent =
+      "Stored data failed validation. Export or recover the original browser data before making changes.";
+  }
+  let idx = keys.indexOf(new Date().toLocaleDateString("sv-SE").slice(0, 7));
+  if (idx >= 0) current = idx;
+} catch (e) {
+  throw Error("Stored workspace invalid; no replacement saved. " + e.message);
+}
+function localSave() {
+  if (liveMode) {
+    return queueLive(JSON.stringify(data));
+  }
+
+  try {
+    localStorage.setItem(KEY, JSON.stringify(data));
+
+    return Promise.resolve(true);
+  } catch (e) {
+    $("storageStatus").textContent =
+      "Browser storage failed. Export a backup before closing this page.";
+
+    return Promise.resolve(false);
+  }
+}
+function save() {
+  localSave();
+  changed();
+  if (typeof updateOverview === "function") updateOverview();
+  if (typeof autoSnapshot === "function") autoSnapshot();
+}
+function toast(s) {
+  $("toast").textContent = s;
+  $("toast").classList.add("show");
+  clearTimeout(timer);
+  timer = setTimeout(() => $("toast").classList.remove("show"), 2400);
+}
+const month = () => data.months[keys[current]],
+  el = (tag, cls, txt) => {
+    let e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (txt !== undefined) e.textContent = txt;
+    return e;
+  },
+  btn = (txt, fn, cls) => {
+    let b = el("button", cls, txt);
+    b.type = "button";
+    b.onclick = fn;
+    return b;
+  };
+const iso = (d) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const dateAt = (i, d) =>
+  new Date(months[i].getFullYear(), months[i].getMonth(), d);
+const todayISO = () => iso(new Date());
+const legacyStart = "2026-12-11";
+const startFor = (h, i) => h.start || (i === 0 ? legacyStart : keys[i] + "-01");
+const scheduleFor = (h) =>
+  Array.isArray(h.schedule) ? h.schedule : [0, 1, 2, 3, 4, 5, 6];
+function eligible(h, i, d) {
+  let date = dateAt(i, d),
+    v = h.log[d] || 0;
+  return (
+    iso(date) <= todayISO() &&
+    (iso(date) >= startFor(h, i) || v > 0) &&
+    v !== 4 &&
+    (scheduleFor(h).includes(date.getDay()) || v > 0)
+  );
+}
+function stats(h, i = current, from = 1, to = days(i)) {
+  let r = { done: 0, partial: 0, missed: 0, logged: 0, opps: 0 };
+  for (let d = from; d <= to; d++) {
+    if (!eligible(h, i, d)) continue;
+    r.opps++;
+    let v = h.log[d];
+    if (v === 1) r.done++;
+    if (v === 2) r.partial++;
+    if (v === 3) r.missed++;
+  }
+  r.logged = r.done + r.partial + r.missed;
+  r.score = r.opps ? (100 * (r.done + r.partial * 0.5)) / r.opps : null;
+  return r;
+}
+function total(m, i = current, from = 1, to = days(i)) {
+  return m.habits.reduce(
+    (a, h) => {
+      let s = stats(h, i, from, to);
+      for (let k of ["done", "partial", "missed", "logged", "opps"])
+        a[k] += s[k];
+      return a;
+    },
+    { done: 0, partial: 0, missed: 0, logged: 0, opps: 0 },
+  );
+}
+const rate = (s, k = "opps") =>
+  s[k] ? (100 * (s.done + s.partial * 0.5)) / s[k] : null;
+const fmt = (n) => (n === null ? "—" : Number(n.toFixed(1)) + "%");
+const pct = (s) => fmt(rate(s));
+function streak(h) {
+  let run = 0,
+    best = 0;
+  for (let i = 0; i <= current; i++) {
+    let x = data.months[keys[i]].habits.find((v) => v.id === h.id);
+    if (!x) {
+      run = 0;
+      continue;
+    }
+    for (let d = 1; d <= days(i); d++) {
+      if (!eligible(x, i, d)) continue;
+      if (x.log[d] === 1) {
+        run++;
+        best = Math.max(run, best);
+      } else if (iso(dateAt(i, d)) !== todayISO() || x.log[d]) run = 0;
+    }
+  }
+  return [run, best];
+}
+function renderTabs() {
+  $("months").replaceChildren(
+    ...months.map((d, i) => {
+      let b = btn(
+        d.toLocaleDateString("en-US", { month: "short", year: "2-digit" }),
+        () => switchMonth(i),
+        i === current ? "active" : "",
+      );
+      b.setAttribute("aria-current", i === current ? "date" : "false");
+      return b;
+    }),
+  );
+  $("monthJump").value = keys[current];
+  $("monthJump").min = keys[0];
+  $("monthJump").max = keys.at(-1);
+  $("monthTitle").textContent = name(current);
+  $("prev").disabled = current === 0;
+  $("next").disabled = current === keys.length - 1;
+}
+async function switchMonth(i) {
+  if (i < 0 || i >= keys.length) return;
+  if (!(await flushJournal())) {
+    toast("Save pending · month unchanged");
+    return;
+  }
+  current = i;
+  selectedDate =
+    keys[i] === todayISO().slice(0, 7) ? todayISO() : keys[i] + "-01";
+  render();
+  $("grid").classList.remove("fade");
+  void $("grid").offsetWidth;
+  $("grid").classList.add("fade");
+}
 let telemetryObserver=null;
 function makeTelemetryRow(){let tr=el('tr','telemetry-row'),label=el('th','telemetry-label'),band=el('th','telemetry-band'),scale=el('th','telemetry-scale');label.innerHTML='<strong>Daily signal</strong><small>Completion waveform</small>';band.colSpan=days(current);band.id='telemetryBand';scale.colSpan=2;scale.innerHTML='<div>100%</div><div>50%</div><div>0%</div>';tr.append(label,band,scale);return tr}
 function watchTelemetry(t){telemetryObserver?.disconnect();if(typeof ResizeObserver!=='undefined'){telemetryObserver=new ResizeObserver(()=>renderTelemetry());telemetryObserver.observe(t);for(let h of t.tHead.rows[1].cells)telemetryObserver.observe(h)}renderTelemetry()}
 function renderTelemetry(){let band=$('telemetryBand');if(!band)return;let rect=band.getBoundingClientRect(),w=rect.width,h=65;if(!w)return;let headers=band.closest('table').tHead.rows[1].cells,points=Array.from({length:days(current)},(_,i)=>{let b=headers[i+1].getBoundingClientRect(),v=rate(total(month(),current,i+1,i+1));return {x:b.left+b.width/2-rect.left,y:v===null?null:57-v*.49,v,d:i+1}});let runs=[],run=[];for(let p of points){if(p.v===null){if(run.length)runs.push(run);run=[]}else run.push(p)}if(run.length)runs.push(run);let paths=runs.map(a=>{let d=`M ${a[0].x} ${a[0].y}`;for(let i=1;i<a.length;i++){let p=a[i-1],q=a[i],mid=(p.x+q.x)/2;d+=` C ${mid} ${p.y}, ${mid} ${q.y}, ${q.x} ${q.y}`}let area=a.length>1?`<path class="telemetry-fill" d="${d} L ${a.at(-1).x} 57 L ${a[0].x} 57 Z"/>`:'';return area+`<path class="telemetry-trace" d="${d}"/>`}).join('');let guides=[8,32.5,57].map(y=>`<line class="telemetry-guide" x1="0" y1="${y}" x2="${w}" y2="${y}"/>`).join('');let marks=points.map((p,i)=>{let left=i? (points[i-1].x+p.x)/2:0,right=i<points.length-1?(p.x+points[i+1].x)/2:w;let desc=name(current)+' '+p.d+' · '+(p.v===null?'No scheduled data':fmt(p.v)+' completion');return `<g class="telemetry-hit" tabindex="0" role="img" aria-label="${desc}"><title>${desc}</title><rect x="${left}" y="0" width="${right-left}" height="65" fill="transparent"/>${p.v===null?`<line class="telemetry-future" x1="${p.x}" x2="${p.x}" y1="53" y2="57"/>`:`<circle class="telemetry-point" cx="${p.x}" cy="${p.y}" r="2.5"/>`}</g>`}).join('');band.innerHTML=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-label="Daily habit completion waveform"><defs><linearGradient id="telemetryGradient" x1="0%" x2="0%" y1="0%" y2="100%"><stop offset="0%" stop-color="var(--cyan)" stop-opacity=".24"/><stop offset="100%" stop-color="var(--cyan)" stop-opacity=".015"/></linearGradient></defs>${guides}${paths}${marks}</svg>`}
 
-function renderGrid(){let t=el('table'),head=el('thead'),r=el('tr');r.append(el('th','','Habit'));let today=new Date();for(let d=1;d<=days(current);d++){let date=new Date(months[current].getFullYear(),months[current].getMonth(),d),h=el('th',date.toDateString()===today.toDateString()?'today':[0,6].includes(date.getDay())?'weekend':'',d);h.title=date.toDateString();r.append(h)}r.append(el('th','','Score'),el('th','','Goal'));head.append(makeTelemetryRow(),r);t.append(head);let body=el('tbody');for(let h of month().habits){let tr=el('tr'),first=el('td'),row=el('div','rowname'),n=el('span','',h.name),controls=el('span');let edit=btn('✎',()=>openEditor(h),'iconbtn'),remove=btn('×',()=>deleteHabit(h),'iconbtn danger');edit.setAttribute('aria-label','Edit '+h.name);remove.setAttribute('aria-label','Remove '+h.name);controls.append(edit,remove);let cat=category(h),dot=el('i','cat-dot');dot.style.background=categoryColors[cat];n.prepend(dot);n.append(el('small','cat-label',cat));row.append(n,controls);first.append(row);tr.append(first);for(let d=1;d<=days(current);d++){let td=el('td'),b=btn('',()=>{let v=((h.log[d]||0)+1)%5;if(v)h.log[d]=v;else delete h.log[d];save();paint();updateRow();renderStats()},'cell');let paint=()=>{let s=h.log[d]||0;b.dataset.s=s;b.disabled=iso(dateAt(current,d))>todayISO();b.classList.toggle('off',!eligible(h,current,d));b.textContent=['','✓','◐','×','–'][s];b.setAttribute('aria-label',`${h.name}, ${name(current)} ${d}: ${['unlogged','done','partial','missed','rest'][s]}`);b.title=b.getAttribute('aria-label')};b.oncontextmenu=e=>{e.preventDefault();delete h.log[d];save();paint();updateRow();renderStats()};paint();td.append(b);tr.append(td)}let score=el('td'),goal=el('td');function updateRow(){let s=stats(h);score.textContent=pct(s);goal.textContent=s.done+'/'+Math.min(h.goal,days(current))}updateRow();tr.append(score,goal);body.append(tr)}t.append(body);$('grid').replaceChildren(t);watchTelemetry(t);if(!month().habits.length)$('grid').append(el('p','','No habits yet. Add one to begin.'))}function renderStats(){renderTelemetry();let m=month(),s=total(m),rank=m.habits.map(h=>({...h,...stats(h),streak:streak(h)})).sort((a,b)=>(b.score??-1)-(a.score??-1)||b.done-a.done),max=Math.max(0,...rank.map(h=>h.done)),leaders=max?rank.filter(h=>h.done===max).map(h=>h.name):[],top=leaders.length>1?leaders.length+' habits tied':leaders[0]||'—',goalCount=rank.filter(h=>h.done>=Math.min(h.goal,days(current))).length,di=keys[current]===todayISO().slice(0,7)?new Date().getDate():null,ds=di?total(m,current,di,di):null,low=rank.filter(h=>h.opps).at(-1);let metrics=[['Monthly consistency',pct(s),s.opps+' elapsed scheduled opportunities'],['Today’s completion',ds?pct(ds):'—',ds?ds.done+' of '+ds.opps+' scheduled habits':'Available in current month'],['Recorded success',fmt(rate(s,'logged')),s.logged+' recorded activities'],['Completed',s.done,'Full completions across habits'],['Most completed',top,max?max+(max===1?' day':' days')+(leaders.length>1?' each':''):'No completions yet'],['Goals reached',goalCount+' / '+rank.length,'Monthly habit targets'],['Needs attention',low?low.name:'—',low?fmt(low.score)+' consistency':'No eligible habits yet']];$('metrics').replaceChildren(...metrics.map(([a,b,c])=>{let d=el('article','card');d.append(el('div','label',a),el('div',a==='Most completed'||a==='Needs attention'?'metric metric-name':'metric',b),el('div','small',c));if(a==='Most completed'&&leaders.length>1){let details=el('details','metric-leaders'),summary=el('summary','','View tied habits'),list=el('ul');for(let n of leaders)list.append(el('li','',n));details.append(summary,list);d.append(details)}return d}));$('ranking').replaceChildren(...rank.map(h=>{let wrap=el('div');wrap.append(barRow(h.name,h.score??0,fmt(h.score)),el('div','small',`Goal ${h.done}/${Math.min(h.goal,days(current))} · Streak ${h.streak[0]} · Best ${h.streak[1]}`));return wrap}));let all={done:0,partial:0,opps:0};$('year').replaceChildren(...keys.map((k,i)=>{let x=total(data.months[k],i);for(let q of Object.keys(all))all[q]+=x[q];return barRow(name(i),rate(x)??0,pct(x))}));$('ytd').textContent='Tracker to date: '+pct(all)+' · '+all.done+' full completions';let daily=Array.from({length:days(current)},(_,j)=>total(m,current,j+1,j+1));$('heat').replaceChildren(...daily.map((x,j)=>{let n=el('span','',j+1),v=rate(x);n.style.background=v===null?'#172530':`rgba(69,217,189,${.09+.72*v/100})`;n.title=`Day ${j+1}: ${pct(x)} (${x.opps} opportunities)`;return n}));let graph=el('div','trend');daily.forEach((x,j)=>{let n=el('div');n.style.height=(rate(x)??0)+'%';n.title=`Day ${j+1}: ${pct(x)}`;graph.append(n)});$('dailyGraph').replaceChildren(graph);let w=[];for(let d=1;d<=days(current);d+=7){let end=Math.min(d+6,days(current)),x=total(m,current,d,end);w.push(barRow(`Days ${d}–${end}`,rate(x)??0,pct(x)))}$('weeks').replaceChildren(...w);renderAnnual();renderReview()}function barRow(n,p,v){let r=el('div','rank'),bar=el('div','bar'),fill=el('i');fill.style.width=p+'%';bar.append(fill);r.append(el('span','',n),bar,el('span','small',v));return r}function render(){normalizeCalendar();renderTabs();renderGrid();renderStats();renderExtras();for(let k of ['wins','friction','nextPlan'])$(k).value=month().notes[k]||''}function openEditor(h){editing=h?.id||null;$('dialogTitle').textContent=h?'Edit habit':'Add habit';$('habitName').value=h?.name||'';$('habitCategory').value=h?category(h):'Personal';$('habitGoal').value=h?.goal||20;$('scope').value=h?'month':'future';$('habitStart').value=h?startFor(h,current): (keys[current]===todayISO().slice(0,7)?todayISO():keys[current]+'-01');$('schedule').replaceChildren(...['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map((n,i)=>{let l=el('label'),c=el('input');c.type='checkbox';c.value=i;c.checked=!h||scheduleFor(h).includes(i);l.append(c,document.createTextNode(n));return l}));$('editor').showModal();$('habitName').focus()}function deleteHabit(h){if(!confirm(`Remove "${h.name}" and its logs from ${name(current)}?`))return;let future=current<keys.length-1&&confirm('Also remove this habit and its logs from all following months? Cancel keeps the removal limited to this month.');for(let i=current;i<=(future?keys.length-1:current);i++)data.months[keys[i]].habits=data.months[keys[i]].habits.filter(x=>x.id!==h.id);save();render();toast('Habit removed')} $('habitForm').onsubmit=e=>{e.preventDefault();let n=$('habitName').value.trim(),g=+$('habitGoal').value;if(!n||!Number.isInteger(g)||g<1||g>31)return;let start=$('habitStart').value,schedule=[...$('schedule').querySelectorAll('input:checked')].map(c=>+c.value);if(!start||!schedule.length){alert('Choose a start date and at least one scheduled weekday.');return}let id=editing||uid(),end=$('scope').value==='future'?keys.length-1:current;for(let i=current;i<=end;i++){let list=data.months[keys[i]].habits,h=list.find(x=>x.id===id);if(h){h.name=n;h.goal=g;h.start=start;h.schedule=schedule;h.category=$('habitCategory').value}else list.push({id,name:n,goal:g,log:{},start,schedule,category:$('habitCategory').value})}save();$('editor').close();render();toast('Habit saved')};$('cancel').onclick=()=>$('editor').close();$('add').onclick=()=>openEditor();$('prev').onclick=()=>switchMonth(current-1);$('next').onclick=()=>switchMonth(current+1);$('monthJump').onchange=async()=>{let i=keys.indexOf($('monthJump').value);if(i>=0)await switchMonth(i);$('monthJump').value=keys[current]};for(let k of ['wins','friction','nextPlan'])$(k).oninput=()=>{month().notes[k]=$(k).value;save()};$('export').onclick=async()=>{if(await flushJournal())downloadRaw(await sealLive(snapshot()),'habit-grid-private-backup.json')};$('import').onclick=()=> $('file').click();$('file').onchange=async()=>{let f=$('file').files[0];if(!f)return;try{let x=JSON.parse(await openLive(await f.text(),livePass,true));if(!valid(x))throw Error('Invalid backup');if(confirm('Replace all current months and logs with this backup?')){if(!await flushJournal())throw Error('Save journal before restoring');if(handle)throw Error('Disconnect the linked Drive file before restoring');checkpointBeforeReplace();lockJournal(true);data=x;adoptCalendar(data);normalizeCalendar();save();render();toast('Backup restored')}}catch(e){alert('Could not import: '+e.message)}finally{$('file').value=''}};
-
+function renderGrid(){let t=el('table'),head=el('thead'),r=el('tr');r.append(el('th','','Habit'));let today=new Date();for(let d=1;d<=days(current);d++){let date=new Date(months[current].getFullYear(),months[current].getMonth(),d),h=el('th',date.toDateString()===today.toDateString()?'today':[0,6].includes(date.getDay())?'weekend':'',d);h.title=date.toDateString();r.append(h)}r.append(el('th','','Score'),el('th','','Goal'));head.append(makeTelemetryRow(),r);t.append(head);let body=el('tbody');for(let h of month().habits){let tr=el('tr'),first=el('td'),row=el('div','rowname'),n=el('span','',h.name),controls=el('span');let edit=btn('✎',()=>openEditor(h),'iconbtn'),remove=btn('×',()=>deleteHabit(h),'iconbtn danger');edit.setAttribute('aria-label','Edit '+h.name);remove.setAttribute('aria-label','Remove '+h.name);controls.append(edit,remove);let cat=category(h),dot=el('i','cat-dot');dot.style.background=categoryColors[cat];n.prepend(dot);n.append(el('small','cat-label',cat));row.append(n,controls);first.append(row);tr.append(first);for(let d=1;d<=days(current);d++){let td=el('td'),b=btn('',()=>{let v=((h.log[d]||0)+1)%5;if(v)h.log[d]=v;else delete h.log[d];save();paint();updateRow();renderStats()},'cell');let paint=()=>{let s=h.log[d]||0;b.dataset.s=s;b.disabled=iso(dateAt(current,d))>todayISO();b.classList.toggle('off',!eligible(h,current,d));b.textContent=['','✓','◐','×','–'][s];b.setAttribute('aria-label',`${h.name}, ${name(current)} ${d}: ${['unlogged','done','partial','missed','rest'][s]}`);b.title=b.getAttribute('aria-label')};b.oncontextmenu=e=>{e.preventDefault();delete h.log[d];save();paint();updateRow();renderStats()};paint();td.append(b);tr.append(td)}let score=el('td'),goal=el('td');function updateRow(){let s=stats(h);score.textContent=pct(s);goal.textContent=s.done+'/'+Math.min(h.goal,days(current))}updateRow();tr.append(score,goal);body.append(tr)}t.append(body);$('grid').replaceChildren(t);watchTelemetry(t);if(!month().habits.length)$('grid').append(el('p','','No habits yet. Add one to begin.'))}function renderStats(){renderTelemetry();let m=month(),s=total(m),rank=m.habits.map(h=>({...h,...stats(h),streak:streak(h)})).sort((a,b)=>(b.score??-1)-(a.score??-1)||b.done-a.done),max=Math.max(0,...rank.map(h=>h.done)),leaders=max?rank.filter(h=>h.done===max).map(h=>h.name):[],top=leaders.length>1?leaders.length+' habits tied':leaders[0]||'—',goalCount=rank.filter(h=>h.done>=Math.min(h.goal,days(current))).length,di=keys[current]===todayISO().slice(0,7)?new Date().getDate():null,ds=di?total(m,current,di,di):null,low=rank.filter(h=>h.opps).at(-1);let metrics=[['Monthly consistency',pct(s),s.opps+' elapsed scheduled opportunities'],['Today’s completion',ds?pct(ds):'—',ds?ds.done+' of '+ds.opps+' scheduled habits':'Available in current month'],['Recorded success',fmt(rate(s,'logged')),s.logged+' recorded activities'],['Completed',s.done,'Full completions across habits'],['Most completed',top,max?max+(max===1?' day':' days')+(leaders.length>1?' each':''):'No completions yet'],['Goals reached',goalCount+' / '+rank.length,'Monthly habit targets'],['Needs attention',low?low.name:'—',low?fmt(low.score)+' consistency':'No eligible habits yet']];$('metrics').replaceChildren(...metrics.map(([a,b,c])=>{let d=el('article','card');d.append(el('div','label',a),el('div',a==='Most completed'||a==='Needs attention'?'metric metric-name':'metric',b),el('div','small',c));if(a==='Most completed'&&leaders.length>1){let details=el('details','metric-leaders'),summary=el('summary','','View tied habits'),list=el('ul');for(let n of leaders)list.append(el('li','',n));details.append(summary,list);d.append(details)}return d}));$('ranking').replaceChildren(...rank.map(h=>{let wrap=el('div');wrap.append(barRow(h.name,h.score??0,fmt(h.score)),el('div','small',`Goal ${h.done}/${Math.min(h.goal,days(current))} · Streak ${h.streak[0]} · Best ${h.streak[1]}`));return wrap}));let all={done:0,partial:0,opps:0};$('year').replaceChildren(...keys.map((k,i)=>{let x=total(data.months[k],i);for(let q of Object.keys(all))all[q]+=x[q];return barRow(name(i),rate(x)??0,pct(x))}));$('ytd').textContent='Tracker to date: '+pct(all)+' · '+all.done+' full completions';let daily=Array.from({length:days(current)},(_,j)=>total(m,current,j+1,j+1));$('heat').replaceChildren(...daily.map((x,j)=>{let n=el('span','',j+1),v=rate(x);n.style.background=v===null?'#172530':`rgba(69,217,189,${.09+.72*v/100})`;n.title=`Day ${j+1}: ${pct(x)} (${x.opps} opportunities)`;return n}));let graph=el('div','trend');daily.forEach((x,j)=>{let n=el('div');n.style.height=(rate(x)??0)+'%';n.title=`Day ${j+1}: ${pct(x)}`;graph.append(n)});$('dailyGraph').replaceChildren(graph);let w=[];for(let d=1;d<=days(current);d+=7){let end=Math.min(d+6,days(current)),x=total(m,current,d,end);w.push(barRow(`Days ${d}–${end}`,rate(x)??0,pct(x)))}$('weeks').replaceChildren(...w);renderAnnual();renderReview()}function barRow(n,p,v){let r=el('div','rank'),bar=el('div','bar'),fill=el('i');fill.style.width=p+'%';bar.append(fill);r.append(el('span','',n),bar,el('span','small',v));return r}function render(){normalizeCalendar();renderTabs();renderGrid();renderStats();renderExtras();for(let k of ['wins','friction','nextPlan'])$(k).value=month().notes[k]||''}function openEditor(h){editing=h?.id||null;$('dialogTitle').textContent=h?'Edit habit':'Add habit';$('habitName').value=h?.name||'';$('habitCategory').value=h?category(h):'Personal';$('habitGoal').value=h?.goal||20;$('scope').value=h?'month':'future';$('habitStart').value=h?startFor(h,current): (keys[current]===todayISO().slice(0,7)?todayISO():keys[current]+'-01');$('schedule').replaceChildren(...['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map((n,i)=>{let l=el('label'),c=el('input');c.type='checkbox';c.value=i;c.checked=!h||scheduleFor(h).includes(i);l.append(c,document.createTextNode(n));return l}));$('editor').showModal();$('habitName').focus()}function deleteHabit(h){if(!confirm(`Remove "${h.name}" and its logs from ${name(current)}?`))return;let future=current<keys.length-1&&confirm('Also remove this habit and its logs from all following months? Cancel keeps the removal limited to this month.');for(let i=current;i<=(future?keys.length-1:current);i++)data.months[keys[i]].habits=data.months[keys[i]].habits.filter(x=>x.id!==h.id);save();render();toast('Habit removed')} $('habitForm').onsubmit=e=>{e.preventDefault();let n=$('habitName').value.trim(),g=+$('habitGoal').value;if(!n||!Number.isInteger(g)||g<1||g>31)return;let start=$('habitStart').value,schedule=[...$('schedule').querySelectorAll('input:checked')].map(c=>+c.value);if(!start||!schedule.length){alert('Choose a start date and at least one scheduled weekday.');return}let id=editing||uid(),end=$('scope').value==='future'?keys.length-1:current;for(let i=current;i<=end;i++){let list=data.months[keys[i]].habits,h=list.find(x=>x.id===id);if(h){h.name=n;h.goal=g;h.start=start;h.schedule=schedule;h.category=$('habitCategory').value}else list.push({id,name:n,goal:g,log:{},start,schedule,category:$('habitCategory').value})}save();$('editor').close();render();toast('Habit saved')};$('cancel').onclick=()=>$('editor').close();$('add').onclick=()=>openEditor();$('prev').onclick=()=>switchMonth(current-1);$('next').onclick=()=>switchMonth(current+1);$('monthJump').onchange=async()=>{let i=keys.indexOf($('monthJump').value);if(i>=0)await switchMonth(i);$('monthJump').value=keys[current]};for(let k of ['wins','friction','nextPlan'])$(k).oninput=()=>{month().notes[k]=$(k).value;save()};$('export').onclick=async()=>{if(await flushJournal())downloadRaw(await sealLive(snapshot()),'habit-grid-private-backup.json')};$('import').onclick=()=> $('file').click();$('file').onchange=async()=>{
+    const f=$('file').files[0];
+    if(!f)return;
+    if(busy||workspaceLocking){$('file').value='';toast('Workspace operation in progress');return}
+    try{
+        const restored=await restoreWorkspace(async()=>{
+            linkMeta=null;
+            const raw=await decodeLinkedFile(await readEncryptedFile(f),true);
+            const credentials=linkMeta;
+            if(!confirm('Replace all current months and logs with this backup?'))return null;
+            return {raw,credentials};
+        });
+        if(restored)toast('Backup restored');
+    }catch(e){alert('Could not import: '+e.message)}
+    finally{linkMeta=null;$('file').value=''}
+};
 // Drive for desktop bridge. No OAuth credentials or external scripts.
 let handle=null, baseline=null, dirty=false, busy=false, blocked=false, syncTimer, epoch=0;
 const mode={mode:'readwrite'}, pickerTypes=[{description:'Habit Grid JSON',accept:{'application/json':['.json']}}];
 const status=t=>$('syncStatus').textContent=t;
 const snapshot=()=>JSON.stringify(data);
+let workspaceLinking = false;
 function changed(){dirty=true;if(handle&&!blocked){status('Changes pending · saving to linked file…');clearTimeout(syncTimer);syncTimer=setTimeout(sync,450)}}
 function dbOp(write,value){return new Promise((resolve,reject)=>{let q=indexedDB.open('habit-grid-sync',1);q.onupgradeneeded=()=>q.result.createObjectStore('settings');q.onerror=()=>reject(q.error);q.onsuccess=()=>{let db=q.result,tx=db.transaction('settings',write?'readwrite':'readonly'),store=tx.objectStore('settings'),r=write?(value?store.put(value,'link'):store.delete('link')):store.get('link');tx.oncomplete=()=>{db.close();resolve(r.result)};tx.onerror=()=>{db.close();reject(tx.error)}}})}
 async function remember(){if(liveMode)return;try{await dbOp(true,handle?{handle,baseline}:null)}catch(e){status('Linked for this session; browser could not remember the file. Re-link next time.')}}
-async function readFile(h,forLink=false){let raw=await (await h.getFile()).text();if(liveMode)raw=await openLive(raw,livePass,forLink);let x=JSON.parse(raw);if(!valid(x))throw Error('Invalid Habit Grid data file');return JSON.stringify(x)}
+async function decodeLinkedFile(raw,forLink=false){if(liveMode)raw=await openLive(raw,null,forLink);let x=JSON.parse(raw);if(!valid(x))throw Error('Invalid Habit Grid data file');return JSON.stringify(x)}
+async function readFile(h,forLink=false){return decodeLinkedFile(await readEncryptedFile(await h.getFile()),forLink)}
 function showLink(){ $('disconnect').hidden=!handle; }
-async function sync(){if(!handle||busy||blocked)return;busy=true;let h=handle,e=epoch;try{if(await h.queryPermission(mode)!=='granted'){status('Permission needed · click Sync now to reconnect.');return}let disk=await readFile(h);if(e!==epoch)return;let local=snapshot();if(disk!==baseline){if(local!==baseline&&local!==disk){blocked=true;status('CONFLICT · local and Drive file both changed. Click Resolve conflict to review both versions. No overwrite performed.');return}if(local===baseline){if(journalDirty||vaultWorking){status('Journal save pending · external refresh deferred');return}checkpointBeforeReplace();lockJournal(true);data=JSON.parse(disk);adoptCalendar(data);normalizeCalendar();localSave();render();}baseline=disk;dirty=snapshot()!==baseline;await remember();}if(snapshot()!==baseline){let next=snapshot();if(await readFile(h)!==baseline){blocked=true;status("CONFLICT · linked file changed before write. Review both versions.");return}if(e!==epoch)return;let w=await h.createWritable();await w.write(liveMode?await sealLive(next):next);await w.close();baseline=next;await remember();}dirty=snapshot()!==baseline;status(dirty?'Changes pending…':'Saved to linked file · '+new Date().toLocaleTimeString()+' · Drive upload managed by desktop app');}catch(e){status('Sync unavailable · '+e.message+' · local data retained. Click Sync now to retry.')}finally{busy=false;if(dirty&&!blocked&&handle&&snapshot()!==baseline){/* periodic retry */}}}
-async function link(create){if(busy)return;if(!window.showOpenFilePicker||!window.showSaveFilePicker){status('File linking requires a supported desktop Chrome or Edge browser.');return}busy=true;try{let h;if(create){h=await showSaveFilePicker({suggestedName:liveMode?'habit-grid-private.json':'habit-grid-data.json',types:pickerTypes});if(!await flushJournal())throw Error('Save journal before creating sync file');await liveQueue;if(liveFailed)throw Error('Local encrypted save failed');let file=await h.getFile();if(file.size){status('Existing file not overwritten. Use Link Drive file instead.');return}let next=snapshot(),w=await h.createWritable();await w.write(liveMode?await sealLive(next):next);await w.close();baseline=next;}else{[h]=await showOpenFilePicker({multiple:false,types:pickerTypes});if(await h.requestPermission(mode)!=='granted')throw Error('Write permission denied');linkMeta=null;let disk=await readFile(h,true);if(disk!==snapshot()&&!confirm('Load this shared file and replace the local tracker? Export your local backup first if needed.'))return;if(!await flushJournal())throw Error('Save journal before linking');checkpointBeforeReplace();await liveQueue;if(linkMeta){liveCryptoKey=linkMeta.key;liveMeta=linkMeta.meta;linkMeta=null;liveSnaps=[];localStorage.removeItem(liveKeyName+'-snapshots');}lockJournal(true);data=JSON.parse(disk);adoptCalendar(data);normalizeCalendar();localSave();render();baseline=disk;}handle=h;epoch++;blocked=false;dirty=snapshot()!==baseline;showLink();status('Linked: '+h.name+' · automatic file saving enabled.');await remember();}catch(e){if(e.name!=='AbortError')status('Could not link: '+e.message)}finally{busy=false}}
+// Shared same-page transition gate. The caller owns busy while awaiting I/O.
+function holdWorkspaceTransition() {
+    const main = document.querySelector('main');
+    const previousInert = main.inert;
+    const previousLinking = workspaceLinking;
+    workspaceLinking = true;
+    main.inert = true;
+    return () => {
+        workspaceLinking = previousLinking;
+        main.inert = previousInert;
+    };
+}
+
+// All runtime replacements use this persistence-before-activation path.
+// Caller must flush the journal (or defer if a draft exists), hold the gate,
+// and confirm any destructive operation before calling.
+async function replaceActiveWorkspace(raw, credentials = null, verify = null) {
+    const original = snapshot();
+    const prepared = prepareWorkspaceReplacement(raw);
+    await snapshotQueue;
+    await liveQueue;
+    if (liveFailed) throw Error('Local encrypted save failed before replacement');
+    if (snapshot() !== original || journalDirty || vaultWorking) {
+        throw Error('Workspace changed before checkpoint. Retry replacement.');
+    }
+    await checkpointBeforeReplace();
+    if (verify) await verify();
+    if (snapshot() !== original || journalDirty || vaultWorking) {
+        throw Error('Workspace changed during checkpoint. Retry replacement.');
+    }
+
+    // Preserve the old encrypted workspace and its snapshots before changing keys.
+    const archiveKey = credentials ? archiveWorkspaceBeforeReplace() : null;
+    await persistWorkspaceReplacement(
+        prepared,
+        credentials ? credentials.key : liveCryptoKey,
+        credentials ? credentials.meta : liveMeta,
+        () => {
+            if (snapshot() !== original || journalDirty || vaultWorking || livePending > 1) {
+                throw Error('Workspace changed during encrypted persistence. Retry replacement.');
+            }
+        },
+        archiveKey
+    );
+
+    // No asynchronous gap between persistence and commitment.
+    if (credentials) {
+        liveCryptoKey = credentials.key;
+        liveMeta = credentials.meta;
+    }
+    lockJournal(true);
+    commitWorkspaceReplacement(prepared);
+    if (credentials) {
+        // The transition already preserved the old snapshots. If cleanup failed,
+        // the intent marker permits deterministic recovery on reload.
+        liveSnaps = [];
+        if (liveFailed) toast('Workspace replaced; reload to finish snapshot cleanup. Archived copy retained.');
+    }
+    try {
+        if (typeof renderSnapshots === 'function') renderSnapshots();
+        if (typeof refreshRecovery === 'function') refreshRecovery();
+        if (typeof refreshPreservedArchives === 'function') refreshPreservedArchives();
+    } catch (error) {
+        toast('Workspace saved; reload if the settings display is incomplete.');
+    }
+    return prepared;
+}
+
+async function sync() {
+    if (!handle || busy || blocked) return;
+    busy = true;
+    const h = handle, e = epoch;
+    try {
+        if (await h.queryPermission(mode) !== 'granted') {
+            status('Permission needed · click Sync now to reconnect.');
+            return;
+        }
+        const disk = await readFile(h);
+        if (e !== epoch) return;
+        const local = snapshot();
+        if (disk !== baseline) {
+            if (local !== baseline && local !== disk) {
+                blocked = true;
+                status('CONFLICT · local and Drive file both changed. Click Resolve conflict to review both versions. No overwrite performed.');
+                return;
+            }
+            if (local === baseline) {
+                if (journalDirty || vaultWorking) {
+                    status('Journal save pending · external refresh deferred');
+                    return;
+                }
+                const release = holdWorkspaceTransition();
+                try {
+                    await replaceActiveWorkspace(disk, null, async () => {
+                        if (e !== epoch || await readFile(h) !== disk) {
+                            throw Error('Linked file changed during checkpoint. Retry sync.');
+                        }
+                    });
+                    baseline = disk;
+                    render();
+                } catch (error) {
+                    throw Error('Remote workspace save failed: ' + error.message);
+                } finally {
+                    release();
+                }
+            }
+            baseline = disk;
+            dirty = snapshot() !== baseline;
+            await remember();
+        }
+        if (snapshot() !== baseline) {
+            await liveQueue;
+            if (liveFailed) throw Error('Local encrypted save failed. Retry saving before writing the linked file.');
+            if (liveMode) assertCurrentStorageRevision();
+            const next = snapshot();
+            const raw = liveMode ? await sealLive(next) : next;
+            if (await readFile(h) !== baseline) {
+                blocked = true;
+                status('CONFLICT · linked file changed before write. Review both versions.');
+                return;
+            }
+            if (e !== epoch) return;
+            if (liveMode) assertCurrentStorageRevision();
+            await writeLinkedFile(h, raw, async () => {
+                if (e !== epoch || await readFile(h) !== baseline) {
+                    blocked = true;
+                    throw Error('CONFLICT · linked file changed while opening the writer. No overwrite performed.');
+                }
+                if (liveMode) assertCurrentStorageRevision();
+            });
+            baseline = next;
+            await remember();
+        }
+        dirty = snapshot() !== baseline;
+        status(dirty ? 'Changes pending…' : 'Saved to linked file · ' + new Date().toLocaleTimeString() + ' · Drive upload managed by desktop app');
+    } catch (error) {
+        status('Sync unavailable · ' + error.message + ' · local data retained. Click Sync now to retry.');
+    } finally {
+        busy = false;
+    }
+}
+
+async function writeLinkedFile(h, raw, verify = null) {
+    // Request exclusive writers where supported; older implementations may ignore mode.
+    const writer = await h.createWritable({mode:'exclusive'});
+    try {
+        if (verify) await verify();
+        await writer.write(raw);
+        await writer.close();
+    } catch (error) {
+        try { await writer.abort?.(); } catch {}
+        throw error;
+    }
+}
+
+async function link(create) {
+    if (busy || workspaceLocking) return;
+    if (!window.showOpenFilePicker || !window.showSaveFilePicker) {
+        status('File linking requires a supported desktop Chrome or Edge browser.');
+        return;
+    }
+    busy = true;
+    const release = holdWorkspaceTransition();
+    try {
+        let h;
+        if (create) {
+            h = await showSaveFilePicker({
+                suggestedName: liveMode ? 'habit-grid-private.json' : 'habit-grid-data.json',
+                types: pickerTypes
+            });
+            if (!await flushJournal()) throw Error('Save journal before creating sync file');
+            await liveQueue;
+            if (liveFailed) throw Error('Local encrypted save failed');
+            const next = snapshot();
+            const raw = liveMode ? await sealLive(next) : next;
+            if ((await h.getFile()).size) {
+                status('Existing file not overwritten. Use Link Drive file instead.');
+                return;
+            }
+            if (liveMode) assertCurrentStorageRevision();
+            await writeLinkedFile(h, raw, async () => {
+                if ((await h.getFile()).size) throw Error('Selected file is no longer empty. Re-link it instead.');
+                if (liveMode) assertCurrentStorageRevision();
+            });
+            baseline = next;
+        } else {
+            [h] = await showOpenFilePicker({multiple:false, types:pickerTypes});
+            if (await h.requestPermission(mode) !== 'granted') throw Error('Write permission denied');
+            linkMeta = null;
+            const originalFile = await readEncryptedFile(await h.getFile());
+            const disk = await decodeLinkedFile(originalFile, true);
+            const credentials = linkMeta;
+            if (!await flushJournal()) throw Error('Save journal before linking');
+            if ((credentials || disk !== snapshot()) && !confirm('Load this shared file and replace the local tracker? Export your local backup first if needed.')) return;
+            await replaceActiveWorkspace(disk, credentials, async () => {
+                if (await readEncryptedFile(await h.getFile()) !== originalFile) {
+                    throw Error('Selected file changed during checkpoint. Re-link it.');
+                }
+            });
+            baseline = disk;
+        }
+        handle = h;
+        epoch++;
+        blocked = false;
+        dirty = snapshot() !== baseline;
+        showLink();
+        status('Linked: ' + h.name + ' · automatic file saving enabled.');
+        await remember();
+        if (!create) {
+            if (typeof resetFocus === 'function') resetFocus();
+            render();
+        }
+    } catch (error) {
+        if (error.name !== 'AbortError') status('Could not link: ' + error.message);
+    } finally {
+        linkMeta = null;
+        release();
+        busy = false;
+    }
+}
+
+// Restore is deliberately disconnected from any linked file.
+async function restoreWorkspace(raw, credentials = null) {
+    if (busy || workspaceLocking) throw Error('Workspace operation in progress. Retry restore.');
+    if (handle) throw Error('Disconnect the linked Drive file before restoring.');
+    busy = true;
+    const release = holdWorkspaceTransition();
+    try {
+        if (!await flushJournal()) throw Error('Save journal before restoring');
+        // File decoding and confirmation also run inside the transition gate.
+        if (typeof raw === 'function') {
+            const incoming = await raw();
+            if (!incoming) return false;
+            raw = incoming.raw;
+            credentials = incoming.credentials;
+        }
+        await replaceActiveWorkspace(raw, credentials);
+        if (typeof resetFocus === 'function') resetFocus();
+        render();
+        return true;
+    } finally {
+        linkMeta = null;
+        release();
+        busy = false;
+    }
+}
 $('connect').onclick=()=>link(false);$('newSync').onclick=()=>link(true);$('syncNow').onclick=async()=>{if(!handle){status('Create or link a Drive data file first.');return}if(blocked){status('Conflict unresolved. Export a backup and re-link the shared file.');return}try{if(await handle.requestPermission(mode)!=='granted')throw Error('Permission denied');await sync()}catch(e){status(e.message)}};
 $('disconnect').onclick=async()=>{if(busy)return;handle=null;baseline=null;blocked=false;epoch++;showLink();await remember();status('Disconnected. Local browser saving remains active.')};
-setInterval(()=>{if(handle&&!document.hidden)sync()},5000);window.addEventListener('focus',()=>sync());window.addEventListener('beforeunload',e=>{if(livePending||liveFailed||journalDirty||vaultWorking||(handle&&snapshot()!==baseline)){e.preventDefault();e.returnValue=''}});
+setInterval(()=>{if(handle&&!document.hidden)sync()},5000);window.addEventListener('focus',()=>sync());window.addEventListener('beforeunload',e=>{if(busy||workspaceLinking||livePending||liveFailed||journalDirty||vaultWorking||(handle&&snapshot()!==baseline)){e.preventDefault();e.returnValue=''}});
 
 const categoryColors={Health:'#6dd6a3',Cybersecurity:'#65c8ff',Creative:'#c39bff',Personal:'#f1c476',Programming:'#ff9f85',Other:'#a7b4c1'};
 function category(h){if(Object.hasOwn(categoryColors,h.category))return h.category;let n=h.name.toLowerCase();return /cyber|security|lab|ejpt/.test(n)?'Cybersecurity':/program|cod(e|ing)/.test(n)?'Programming':/creative|writ|game dev/.test(n)?'Creative':/water|exercise|sleep|greens|meditat|workout/.test(n)?'Health':'Personal'}
@@ -138,7 +1657,7 @@ function renderReview(){let d=monday(new Date(reviewDate+'T12:00:00')),x=sumDays
 $('reviewDate').onchange=()=>{if($('reviewDate').validity.valid&&$('reviewDate').value){reviewDate=$('reviewDate').value;renderReview()}};$('copyReview').onclick=async()=>{try{await navigator.clipboard.writeText($('review').textContent);toast('Review copied')}catch{toast('Select the review text to copy manually')}};
 // Local timer runtime, with completed sessions stored in shared JSON. Deadline based, not interval counting.
 let focusPhase='focus',focusRemaining=1500,focusDeadline=null,focusRun=null;function duration(){return Math.max(1,Math.min(focusPhase==='focus'?180:60,Number($(focusPhase==='focus'?'focusMinutes':'breakMinutes').value)|| (focusPhase==='focus'?25:5)))*60}function renderFocus(){let left=focusDeadline?Math.max(0,Math.ceil((focusDeadline-Date.now())/1000)):focusRemaining;$('focusClock').textContent=String(Math.floor(left/60)).padStart(2,'0')+':'+String(left%60).padStart(2,'0');$('focusMode').textContent=focusPhase==='focus'?'FOCUS SESSION':'RECOVERY BREAK';$('focusToggle').textContent=focusDeadline?'Pause':'Start';let a=(extras().sessions||[]).filter(v=>v.date===todayISO());$('focusToday').textContent=a.length+' completed focus sessions today · '+a.reduce((n,v)=>n+v.minutes,0)+' minutes'}
-function resetFocus(){focusDeadline=null;focusRun=null;focusRemaining=duration();renderFocus()}$('focusToggle').onclick=()=>{if(focusDeadline){focusRemaining=Math.max(0,Math.ceil((focusDeadline-Date.now())/1000));focusDeadline=null}else{if(!focusRun)focusRun={id:uid(),minutes:focusRemaining/60,tag:$('focusTag').value};focusDeadline=Date.now()+focusRemaining*1000}renderFocus()};$('focusReset').onclick=resetFocus;$('focusSwitch').onclick=()=>{focusPhase=focusPhase==='focus'?'break':'focus';resetFocus()};for(let id of ['focusMinutes','breakMinutes'])$(id).onchange=()=>{if(!focusDeadline&&!focusRun)resetFocus()};setInterval(()=>{if(focusDeadline&&Date.now()>=focusDeadline){if(focusPhase==='focus'&&focusRun){let a=ensureExtras();a.sessions??=[];if(!a.sessions.some(v=>v.id===focusRun.id))a.sessions.push({...focusRun,date:todayISO()});save();renderReview()}toast(focusPhase==='focus'?'Focus complete · take a break':'Break complete · ready to focus');focusPhase=focusPhase==='focus'?'break':'focus';resetFocus()}else if(focusDeadline)renderFocus()},250);
+function resetFocus(){focusDeadline=null;focusRun=null;focusRemaining=duration();renderFocus()}$('focusToggle').onclick=()=>{if(focusDeadline){focusRemaining=Math.max(0,Math.ceil((focusDeadline-Date.now())/1000));focusDeadline=null}else{if(!focusRun)focusRun={id:uid(),minutes:focusRemaining/60,tag:$('focusTag').value};focusDeadline=Date.now()+focusRemaining*1000}renderFocus()};$('focusReset').onclick=resetFocus;$('focusSwitch').onclick=()=>{focusPhase=focusPhase==='focus'?'break':'focus';resetFocus()};for(let id of ['focusMinutes','breakMinutes'])$(id).onchange=()=>{if(!focusDeadline&&!focusRun)resetFocus()};setInterval(()=>{if(workspaceLinking||workspaceLocking)return;if(focusDeadline&&Date.now()>=focusDeadline){if(focusPhase==='focus'&&focusRun){let a=ensureExtras();a.sessions??=[];if(!a.sessions.some(v=>v.id===focusRun.id))a.sessions.push({...focusRun,date:todayISO()});save();renderReview()}toast(focusPhase==='focus'?'Focus complete · take a break':'Break complete · ready to focus');focusPhase=focusPhase==='focus'?'break':'focus';resetFocus()}else if(focusDeadline)renderFocus()},250);
 // Journal vault: only ciphertext is persisted; decrypted entries and key remain in memory.
 let vaultKey=null,vaultEntries=null,vaultFingerprint='',journalEditDate=null,journalDirty=false,vaultWorking=false,archiveDate='',vaultGeneration=0;
 const vaultEncoder=new TextEncoder(),vaultDecoder=new TextDecoder();
@@ -214,15 +1733,171 @@ function renderMissions(){let all=missions();$('missionSummary').replaceChildren
 $('missionAdd').onclick=()=>{let t=prompt('Mission title');if(t?.trim()){(ensureExtras().missions??=[]).push({id:uid(),title:t.trim().slice(0,120),due:'',notes:'',steps:[],habits:[],archived:false});save();renderMissions()}};
 
 const SNAPKEY='habit-grid-snapshots-v1';
+
+let snapshotQueue = Promise.resolve();
+
+function enqueueSnapshot(operation) {
+    const result = snapshotQueue.then(operation);
+
+    snapshotQueue = result.catch(() => {});
+
+    return result;
+}
+
 function getSnapshots(){if(liveMode)return liveSnaps.slice();try{let a=JSON.parse(localStorage.getItem(SNAPKEY)||'[]');return Array.isArray(a)?a.filter(x=>x&&typeof x.raw==='string'&&typeof x.date==='string'):[]}catch{return []}}
-function takeSnapshot(reason){try{let raw=snapshot();if(!valid(JSON.parse(raw)))throw Error('Invalid tracker data');let a=getSnapshots();if(a[0]?.raw===raw)return true;a.unshift({date:new Date().toISOString(),reason,raw});if(liveMode){liveSnaps=a.slice(0,7);queueLive(JSON.stringify(liveSnaps),liveKeyName+'-snapshots')}else localStorage.setItem(SNAPKEY,JSON.stringify(a.slice(0,7)));$('backupStatus').textContent='Snapshot saved in this browser.';renderSnapshots();return true}catch(e){$('backupStatus').textContent='Snapshot failed: '+e.message+' · Export a manual backup.';return false}}
-function checkpointBeforeReplace(){if(!takeSnapshot('Before replacement')){if(!confirm('Local snapshot failed. Continue replacing data?'))throw Error('Replacement cancelled')}}
-function autoSnapshot(){let a=getSnapshots();if(!a.length||Date.now()-Date.parse(a[0].date)>=86400000)takeSnapshot('Automatic daily')}
+
+function takeSnapshot(reason) {
+    if (workspaceLocking || workspaceLinking) {
+    return Promise.resolve(false);
+}
+
+    return enqueueSnapshot(
+        () => performSnapshot(reason)
+    );
+}
+
+async function performSnapshot(reason) {
+    try {
+        const raw = snapshot();
+
+        if (!valid(JSON.parse(raw))) {
+            throw Error('Invalid tracker data');
+        }
+
+        const snapshots = getSnapshots();
+
+        snapshots.unshift({
+            date: new Date().toISOString(),
+            reason,
+            raw
+        });
+
+        const next = snapshots.slice(0, 7);
+
+        if (liveMode) {
+            const saved = await queueLive(
+                JSON.stringify(next),
+                liveKeyName + '-snapshots'
+            );
+
+            if (saved !== true) {
+                throw Error('Encrypted snapshot write failed');
+            }
+
+            liveSnaps = next;
+        } else {
+            localStorage.setItem(
+                SNAPKEY,
+                JSON.stringify(next)
+            );
+        }
+
+        $('backupStatus').textContent =
+            'Snapshot saved in this browser.';
+
+        renderSnapshots();
+
+        return true;
+
+    } catch (e) {
+        $('backupStatus').textContent =
+            'Snapshot failed: ' + e.message +
+            ' · Export a manual backup.';
+
+        return false;
+    }
+}
+
+async function checkpointBeforeReplace() {
+    const saved = await enqueueSnapshot(
+        () => performSnapshot('Before replacement')
+    );
+
+    if (!saved) {
+        throw Error(
+            'Replacement cancelled: local snapshot failed'
+        );
+    }
+}
+
+let autoSnapshotPending = false;
+
+function autoSnapshot() {
+    if (
+    workspaceLocking ||
+    workspaceLinking ||
+    autoSnapshotPending
+) {
+    return;
+}
+
+    autoSnapshotPending = true;
+
+    return enqueueSnapshot(async () => {
+        const snapshots = getSnapshots();
+
+        const due = !snapshots.length ||
+            Date.now() - Date.parse(snapshots[0].date)
+                >= 86400000;
+
+        if (due) {
+            return await performSnapshot('Automatic daily');
+        }
+
+        return true;
+    }).finally(() => {
+        autoSnapshotPending = false;
+    });
+}
 async function downloadSnapshot(x){if(liveMode){downloadRaw(await sealLive(x.raw),'habit-grid-private-snapshot.json');return}let u=URL.createObjectURL(new Blob([x.raw],{type:'application/json'}));let a=el('a');a.href=u;a.download='habit-grid-snapshot-'+x.date.replace(/[:.]/g,'-')+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
 function renderSnapshots(){let a=getSnapshots();$('backupList').replaceChildren(...a.map(x=>{let row=el('div','backup-row');row.append(el('span','small',new Date(x.date).toLocaleString()+' · '+x.reason),btn('Download',()=>downloadSnapshot(x)));return row}));if(!a.length)$('backupList').append(el('p','small','No snapshots yet.'))}
-$('makeSnapshot').onclick=()=>takeSnapshot('Manual');$('checkIntegrity').onclick=()=>{$('backupStatus').textContent=valid(data)?'Data structure valid. Encrypted contents require a successful journal unlock to verify.':'Data structure invalid. Export a backup before making changes.'};$('clearSnapshots').onclick=()=>{if(confirm('Delete all browser-local snapshots? This does not delete Drive data or downloaded files.')){if(liveMode){liveSnaps=[];queueLive('[]',liveKeyName+'-snapshots')}else localStorage.removeItem(SNAPKEY);renderSnapshots();$('backupStatus').textContent='Local snapshots deleted.'}};
+$('makeSnapshot').onclick=()=>takeSnapshot('Manual');$('checkIntegrity').onclick=()=>{$('backupStatus').textContent=valid(data)?'Data structure valid. Encrypted contents require a successful journal unlock to verify.':'Data structure invalid. Export a backup before making changes.'};
+
+async function performClearSnapshots() {
+    try {
+        if (liveMode) {
+            const saved = await queueLive(
+                '[]',
+                liveKeyName + '-snapshots'
+            );
+
+            if (saved !== true) {
+                throw Error('Encrypted snapshot deletion failed');
+            }
+
+            liveSnaps = [];
+        } else {
+            localStorage.removeItem(SNAPKEY);
+        }
+
+        renderSnapshots();
+
+        $('backupStatus').textContent =
+            'Local snapshots deleted.';
+
+        return true;
+
+    } catch (e) {
+        $('backupStatus').textContent =
+            'Snapshot deletion failed: ' + e.message;
+
+        return false;
+    }
+}
+
+$('clearSnapshots').onclick = async () => {
+    if (workspaceLocking || workspaceLinking) return;
+    if (!confirm(
+        'Delete all browser-local snapshots? ' +
+        'This does not delete Drive data or downloaded files.'
+    )) {
+        return;
+    }
+
+    await enqueueSnapshot(performClearSnapshots);
+};
 let lastActivity=Date.now();let lockMinutes=5;try{let n=localStorage.getItem('habit-grid-autolock');if(n!==null&&[0,1,5,15,30].includes(+n))lockMinutes=+n}catch{}$('autoLock').value=String(lockMinutes);$('autoLock').onchange=()=>{lockMinutes=+$('autoLock').value;lastActivity=Date.now();try{localStorage.setItem('habit-grid-autolock',String(lockMinutes))}catch{toast('Setting applies for this session only')}};for(let event of ['pointerdown','keydown','input','wheel'])document.addEventListener(event,()=>{lastActivity=Date.now()},{passive:true});
-let idleLocking=false;async function checkIdle(){if(!lockMinutes||!vaultKey||vaultWorking||Date.now()-lastActivity<lockMinutes*60000)return;if(idleLocking)return;idleLocking=true;let activity=lastActivity;try{if(!await flushJournal()){toast('Auto-lock delayed · encrypted save failed');lastActivity=Date.now();return}if(activity!==lastActivity||journalDirty||vaultWorking)return;if($('recoveryDialog').open)closeRecovery();if($('vaultDialog').open)$('vaultDialog').close();await lockWorkspace()}finally{idleLocking=false}}
+let idleLocking=false;async function checkIdle(){if(busy||workspaceLinking||workspaceLocking)return;if(!lockMinutes||!vaultKey||vaultWorking||Date.now()-lastActivity<lockMinutes*60000)return;if(idleLocking)return;idleLocking=true;let activity=lastActivity;try{if(!await flushJournal()){toast('Auto-lock delayed · encrypted save failed');lastActivity=Date.now();return}if(activity!==lastActivity||journalDirty||vaultWorking)return;if($('recoveryDialog').open)closeRecovery();if($('vaultDialog').open)$('vaultDialog').close();await lockWorkspace()}finally{idleLocking=false}}
 
 const lifeSpec=[['mood','Mood',1,5],['energy','Energy',1,5],['stress','Stress',1,5],['sleep','Sleep (hours)',0,24],['motivation','Motivation',1,5]];
 function extension(){let a=ensureExtras();return a.expansion??={time:[],life:{},captures:[],budget:0}}
@@ -239,14 +1914,157 @@ $('timeDate').value=todayISO();$('lifeDate').value=todayISO();$('lifeDate').onch
 
 
 // Release 3.1: extensible calendar, local display settings and keyboard navigation.
-function normalizeCalendar(){current=Math.max(0,Math.min(current,keys.length-1));if(!keys.includes(selectedDate.slice(0,7)))selectedDate=keys[current]+'-01';if(!keys.includes(reviewDate.slice(0,7)))reviewDate=keys[current]+'-01';let last=months.at(-1),end=iso(new Date(last.getFullYear(),last.getMonth()+1,0));for(let id of ['objectiveDate','journalPicker','reviewDate','timeDate','lifeDate']){$(id).min=keys[0]+'-01';$(id).max=end;}let a=$('archiveMonth'),old=a.value;if(a.options.length!==keys.length){a.replaceChildren(...keys.map((k,i)=>{let o=el('option','',name(i));o.value=k;return o}));a.value=keys.includes(old)?old:keys[current]}let y=$('heatYear'),years=[...new Set(keys.map(k=>k.slice(0,4)))],chosen=y.value;if(y.options.length!==years.length){y.replaceChildren(...years.map(k=>{let o=el('option','',k);o.value=k;return o}));y.value=years.includes(chosen)?chosen:years.at(-1)}$('calendarRange').textContent=name(0)+' – '+name(keys.length-1);$('extendThrough').min=keys.at(-1);}
-$('extendCalendar').onclick=async()=>{let k=$('extendThrough').value;if(!/^\d{4}-\d{2}$/.test(k)||k<=keys.at(-1)||k>'2046-12')return toast('Choose a later month, through December 2046.');if(!await flushJournal())return toast('Save your journal before extending the calendar.');let last=months.at(-1),next=new Date(last.getFullYear(),last.getMonth()+1,1),template=data.months[keys.at(-1)].habits;while(iso(next).slice(0,7)<=k){let mk=iso(next).slice(0,7);data.months[mk]={habits:template.map(h=>({...h,log:{},start:mk+'-01'})),notes:{}};next=new Date(next.getFullYear(),next.getMonth()+1,1)}adoptCalendar(data);save();render();toast('Calendar extended through '+k)};
-const widgetOptions=[['metrics','Monthly performance'],['overviewSummary','Today’s summary']];let widgetPrefs={};try{widgetPrefs=JSON.parse(localStorage.getItem('habit-grid-widgets')||'{}')||{}}catch{};for(let [id,label] of widgetOptions){let l=el('label'),c=el('input');c.type='checkbox';c.checked=widgetPrefs[id]!==false;$(id).hidden=!c.checked;c.onchange=()=>{widgetPrefs[id]=c.checked;$(id).hidden=!c.checked;try{localStorage.setItem('habit-grid-widgets',JSON.stringify(widgetPrefs))}catch{toast('Display setting could not be persisted')}};l.append(c,document.createTextNode(label));$('widgetPrefs').append(l)}
-const commands=[...moduleNames.map(([id,num,label])=>[label,()=>showView(id)]),['Export JSON backup',()=>$('export').click()],['Sync now',()=>$('syncNow').click()],['Go to current month',()=>{let i=keys.indexOf(todayISO().slice(0,7));if(i>=0)switchMonth(i)}],['Create local snapshot',()=>{takeSnapshot('Manual');toast('Snapshot requested')}]];
-function filterCommands(){let q=$('commandSearch').value.toLowerCase();$('commandResults').replaceChildren(...commands.filter(([n])=>n.toLowerCase().includes(q)).map(([n,fn])=>btn(n,()=>{$('commandDialog').close();fn()})));}function openCommands(){if(document.querySelector('dialog[open]'))return;$('commandSearch').value='';filterCommands();$('commandDialog').showModal();$('commandSearch').focus()};$('openCommands').onclick=openCommands;$('closeCommands').onclick=()=>$('commandDialog').close();$('commandSearch').oninput=filterCommands;$('commandSearch').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('commandResults').querySelector('button')?.click()}if(e.key==='ArrowDown'){e.preventDefault();$('commandResults').querySelector('button')?.focus()}};document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();openCommands()}});
-function closeWelcome(){ $('welcomeDialog').close();try{localStorage.setItem('habit-grid-welcomed','1')}catch{}}$('welcomeClose').onclick=closeWelcome;$('welcomeHabits').onclick=()=>{closeWelcome();showView('habits')};$('welcomeSettings').onclick=()=>{closeWelcome();showView('settings')};$('showWelcome').onclick=()=>$('welcomeDialog').showModal();try{if(!localStorage.getItem('habit-grid-welcomed')&&!localStorage.getItem(KEY))$('welcomeDialog').showModal()}catch{}
+function prepareCalendarSelection(calendar, index, selected, review) {
+  const nextCurrent = Math.max(0, Math.min(index, calendar.length - 1));
 
-setInterval(checkIdle,1000);document.addEventListener('visibilitychange',()=>{if(document.hidden&&journalDirty)flushJournal();checkIdle()});showView('overview');
+  return {
+    current: nextCurrent,
+
+    selectedDate: calendar.includes(selected.slice(0, 7))
+      ? selected
+      : calendar[nextCurrent] + "-01",
+
+    reviewDate: calendar.includes(review.slice(0, 7))
+      ? review
+      : calendar[nextCurrent] + "-01",
+  };
+}
+
+function normalizeCalendar() {
+  const selection = prepareCalendarSelection(
+    keys,
+    current,
+    selectedDate,
+    reviewDate,
+  );
+
+  current = selection.current;
+  selectedDate = selection.selectedDate;
+  reviewDate = selection.reviewDate;
+
+  updateCalendarControls();
+}
+
+function updateCalendarControls() {
+  const last = months.at(-1);
+
+  const end = iso(new Date(last.getFullYear(), last.getMonth() + 1, 0));
+
+  for (const id of [
+    "objectiveDate",
+    "journalPicker",
+    "reviewDate",
+    "timeDate",
+    "lifeDate",
+  ]) {
+    $(id).min = keys[0] + "-01";
+    $(id).max = end;
+  }
+
+  const a = $("archiveMonth");
+  const old = a.value;
+
+  if (a.options.length !== keys.length) {
+    a.replaceChildren(
+      ...keys.map((k, i) => {
+        const o = el("option", "", name(i));
+
+        o.value = k;
+
+        return o;
+      }),
+    );
+
+    a.value = keys.includes(old) ? old : keys[current];
+  }
+
+  const y = $("heatYear");
+
+  const years = [...new Set(keys.map((k) => k.slice(0, 4)))];
+
+  const chosen = y.value;
+
+  if (y.options.length !== years.length) {
+    y.replaceChildren(
+      ...years.map((k) => {
+        const o = el("option", "", k);
+
+        o.value = k;
+
+        return o;
+      }),
+    );
+
+    y.value = years.includes(chosen) ? chosen : years.at(-1);
+  }
+
+  $("calendarRange").textContent = name(0) + " – " + name(keys.length - 1);
+
+  $("extendThrough").min = keys.at(-1);
+}
+function filterCommands() {
+  let q = $("commandSearch").value.toLowerCase();
+  $("commandResults").replaceChildren(
+    ...commands
+      .filter(([n]) => n.toLowerCase().includes(q))
+      .map(([n, fn]) =>
+        btn(n, () => {
+          $("commandDialog").close();
+          fn();
+        }),
+      ),
+  );
+}
+function openCommands() {
+  if (document.querySelector("dialog[open]")) return;
+  $("commandSearch").value = "";
+  filterCommands();
+  $("commandDialog").showModal();
+  $("commandSearch").focus();
+}
+$("openCommands").onclick = openCommands;
+$("closeCommands").onclick = () => $("commandDialog").close();
+$("commandSearch").oninput = filterCommands;
+$("commandSearch").onkeydown = (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    $("commandResults").querySelector("button")?.click();
+  }
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    $("commandResults").querySelector("button")?.focus();
+  }
+};
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openCommands();
+  }
+});
+function closeWelcome() {
+  $("welcomeDialog").close();
+  try {
+    localStorage.setItem("habit-grid-welcomed", "1");
+  } catch {}
+}
+$("welcomeClose").onclick = closeWelcome;
+$("welcomeHabits").onclick = () => {
+  closeWelcome();
+  showView("habits");
+};
+$("welcomeSettings").onclick = () => {
+  closeWelcome();
+  showView("settings");
+};
+$("showWelcome").onclick = () => $("welcomeDialog").showModal();
+try {
+  if (
+    !localStorage.getItem("habit-grid-welcomed") &&
+    !localStorage.getItem(KEY)
+  )
+    $("welcomeDialog").showModal();
+} catch {}
+setInterval(checkIdle,1000);document.addEventListener('visibilitychange',()=>{if(document.hidden&&journalDirty&&!workspaceLinking&&!workspaceLocking)flushJournal();checkIdle()});showView('overview');
 
 render();
 updateOverview();
@@ -261,7 +2079,46 @@ let conflictDisk=null;
 function downloadRaw(raw,filename){let u=URL.createObjectURL(new Blob([raw],{type:'application/json'}));let a=el('a');a.href=u;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
 async function openConflict(){if(!handle||busy)return;try{if(!await flushJournal())throw Error('Journal save failed');conflictDisk=await readFile(handle);$('conflictInfo').textContent='Linked file: '+handle.name+' · choose one complete version.';conflictDialog.showModal()}catch(e){status('Conflict review failed: '+e.message)}}
 $('conflictLocalBackup').onclick=async()=>downloadRaw(liveMode?await sealLive(snapshot()):snapshot(),'habit-grid-conflict-local.json');$('conflictDiskBackup').onclick=async()=>downloadRaw(liveMode?await sealLive(conflictDisk):conflictDisk,'habit-grid-conflict-linked.json');$('conflictCancel').onclick=()=>conflictDialog.close();
-async function resolveConflict(useLocal){if(busy||!handle)return;busy=true;try{if(!await flushJournal())throw Error('Journal save failed');if(await readFile(handle)!==conflictDisk)throw Error('Linked file changed again. Close and reopen conflict review.');if(!confirm('Replace the '+(useLocal?'linked':'local')+' version? Download both copies first.'))return;if(!takeSnapshot('Before conflict resolution'))throw Error('Local backup failed');if(useLocal){if(await readFile(handle)!==conflictDisk)throw Error("Linked file changed during confirmation. Reopen conflict review.");let raw=snapshot(),w=await handle.createWritable();await w.write(liveMode?await sealLive(raw):raw);await w.close();baseline=raw}else{lockJournal(true);data=JSON.parse(conflictDisk);adoptCalendar(data);normalizeCalendar();localSave();baseline=conflictDisk;render()}blocked=false;dirty=snapshot()!==baseline;await remember();conflictDialog.close();status('Conflict resolved · selected version retained');}catch(e){$('conflictInfo').textContent=e.message}finally{busy=false}}
+async function resolveConflict(useLocal) {
+    if (busy || workspaceLocking || !handle) return;
+    busy = true;
+    const release = holdWorkspaceTransition();
+    const h = handle, reviewed = conflictDisk;
+    try {
+        if (!await flushJournal()) throw Error('Journal save failed');
+        if (await readFile(h) !== reviewed) throw Error('Linked file changed again. Close and reopen conflict review.');
+        if (!confirm('Replace the '+(useLocal?'linked':'local')+' version? Download both copies first.')) return;
+        const verify = async () => {
+            if (await readFile(h) !== reviewed) throw Error('Linked file changed during confirmation. Reopen conflict review.');
+        };
+        if (useLocal) {
+            await checkpointBeforeReplace();
+            const raw = snapshot();
+            const encrypted = liveMode ? await sealLive(raw) : raw;
+            await verify();
+            if (liveMode) assertCurrentStorageRevision();
+            await writeLinkedFile(h, encrypted, async () => {
+                await verify();
+                if (liveMode) assertCurrentStorageRevision();
+            });
+            baseline=raw;
+        } else {
+            await replaceActiveWorkspace(reviewed, null, verify);
+            baseline=reviewed;
+            render();
+        }
+        blocked=false;
+        dirty=snapshot()!==baseline;
+        await remember();
+        conflictDialog.close();
+        status('Conflict resolved · selected version retained');
+    } catch(e) {
+        $('conflictInfo').textContent=e.message;
+    } finally {
+        release();
+        busy=false;
+    }
+}
 $('conflictUseDisk').onclick=()=>resolveConflict(false);$('conflictUseLocal').onclick=()=>resolveConflict(true);
 const originalSyncClick=$('syncNow').onclick;$('syncNow').onclick=()=>blocked?openConflict():originalSyncClick();
 const resolveButton=btn('Resolve conflict',openConflict);$('syncNow').after(resolveButton);resolveButton.hidden=true;setInterval(()=>{resolveButton.hidden=!blocked},500);
@@ -290,7 +2147,7 @@ async function sealBackup(raw,pass){let salt=crypto.getRandomValues(new Uint8Arr
 async function openBackup(o,pass){if(!o||o.format!=='habit-grid-encrypted-backup'||o.version!==1||o.iterations!==600000||typeof o.ciphertext!=='string'||o.ciphertext.length>80000000||typeof o.salt!=='string'||typeof o.iv!=='string')throw Error('Unsupported backup format');let salt=backupBytes(o.salt),iv=backupBytes(o.iv);if(salt.length!==16||iv.length!==12)throw Error('Invalid backup metadata');let key=await backupKey(pass,salt),raw=await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:backupAAD},key,backupBytes(o.ciphertext)),x=JSON.parse(new TextDecoder().decode(raw));if(!valid(x))throw Error('Restored data failed validation');return x}
 let pendingBackup=null,backupMode='export';function showBackup(mode){backupMode=mode;$('backupTitle').textContent=mode==='export'?'Create encrypted backup':'Restore encrypted backup';$('backupConfirmLabel').hidden=mode!=='export';$('backupPass').value=$('backupConfirm').value='';backupDialog.showModal()}
 $('secureExport').onclick=()=>showBackup('export');$('secureImport').onclick=()=>$('secureFile').click();$('secureFile').onchange=async()=>{try{let f=$('secureFile').files[0];if(!f)return;if(f.size>80000000)throw Error('Backup too large');pendingBackup=JSON.parse(await f.text());showBackup('restore')}catch(e){$('secureStatus').textContent=e.message}finally{$('secureFile').value=''}};$('backupCancel').onclick=()=>backupDialog.close();backupDialog.addEventListener('close',()=>{$('backupPass').value=$('backupConfirm').value='';pendingBackup=null});
-$('backupForm').onsubmit=async e=>{e.preventDefault();let pass=$('backupPass').value,mode=backupMode,source=pendingBackup;if(mode==='export'&&(pass.length<12||pass!==$('backupConfirm').value)){alert('Use at least 12 characters and matching passphrases.');return} $('backupSubmit').disabled=true;try{if(!await flushJournal())throw Error('Journal save failed');if(mode==='export'){let o=await sealBackup(snapshot(),pass);downloadRaw(JSON.stringify(o),'habit-grid-encrypted-'+todayISO()+'.json');$('secureStatus').textContent='Encrypted backup generated. Store its passphrase separately.'}else{let x=await openBackup(source,pass);if(!confirm('Restore this backup? The current tracker will be replaced. A local snapshot will be created first.'))return;if(!takeSnapshot('Before encrypted restore'))throw Error('Could not create local snapshot');if(handle){throw Error('Disconnect the linked Drive file before restoring. Reconnect deliberately afterward.')}lockJournal(true);data=x;adoptCalendar(data);normalizeCalendar();save();render();$('secureStatus').textContent='Encrypted backup restored locally.'}backupDialog.close()}catch(e){$('secureStatus').textContent='Backup operation failed: '+e.message;alert('Backup operation failed: '+e.message)}finally{$('backupSubmit').disabled=false}};
+$('backupForm').onsubmit=async e=>{e.preventDefault();let pass=$('backupPass').value,mode=backupMode,source=pendingBackup;if(mode==='export'&&(pass.length<12||pass!==$('backupConfirm').value)){alert('Use at least 12 characters and matching passphrases.');return} $('backupSubmit').disabled=true;try{if(!await flushJournal())throw Error('Journal save failed');if(mode==='export'){let o=await sealBackup(snapshot(),pass);downloadRaw(JSON.stringify(o),'habit-grid-encrypted-'+todayISO()+'.json');$('secureStatus').textContent='Encrypted backup generated. Store its passphrase separately.'}else{let x=await openBackup(source,pass);if(!confirm('Restore this backup? The current tracker will be replaced. A local snapshot will be created first.'))return;await restoreWorkspace(JSON.stringify(x));$('secureStatus').textContent='Encrypted backup restored locally.'}backupDialog.close()}catch(e){$('secureStatus').textContent='Backup operation failed: '+e.message;alert('Backup operation failed: '+e.message)}finally{$('backupSubmit').disabled=false}};
 const s33=el('style');s33.textContent='.dash-pref{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line,#263744)} .dash-pref label,.dash-pref>span:first-child{flex:1} #widgetPrefs{display:grid;grid-template-columns:1fr} #backupForm{display:grid;gap:12px} #backupForm label{display:grid;gap:6px}';document.head.append(s33);
 
 
@@ -330,14 +2187,164 @@ $('syncStatus').setAttribute('role','status');$('toast').setAttribute('role','st
 const releasePanel=el('section','panel');releasePanel.innerHTML=`<div class="label">System / release information</div><h2>About HABIT // GRID</h2><p>Version 4.0 RC1 · Portable HTML · No network service required.</p><p class="small">The application stores tracker data locally and optionally writes to a linked JSON file. Google Drive desktop manages cloud upload. Unified workspace encryption protects the active tracker file and journal. Never distribute your personal JSON file or recovery key with the application.</p><p class="small">Release candidate: encrypted save queue isolation, workspace snapshot isolation, and lock coordination. Browser and Drive integration still require testing.</p>`;$('view-settings').append(releasePanel);
 
 
-let workspaceLocking=false;async function lockWorkspace(){if(workspaceLocking)return;workspaceLocking=true;const main=document.querySelector('main');main.inert=true;try{if(!await flushJournal())return;await liveQueue;if(liveFailed){toast('Lock delayed · local save failed');return}if(handle){await sync();if(snapshot()!==baseline){toast('Local copy saved; Drive changes pending.')}}await liveQueue;if(liveFailed||journalDirty){toast('Lock delayed · save pending');return}location.reload()}finally{workspaceLocking=false;main.inert=false}}
+let workspaceLocking = false;
+
+async function lockWorkspace() {
+    if (workspaceLocking) return;
+
+    if (busy) {
+        toast(
+            'Lock delayed · synchronization in progress'
+        );
+
+        return;
+    }
+
+    workspaceLocking = true;
+
+    const main = document.querySelector('main');
+    main.inert = true;
+
+    try {
+        if (!await flushJournal()) return;
+
+        await snapshotQueue;
+        await liveQueue;
+
+        if (liveFailed) {
+            toast('Lock delayed · local save failed');
+            return;
+        }
+
+        if (handle) {
+            await sync();
+
+            if (snapshot() !== baseline) {
+                toast('Local copy saved; Drive changes pending.');
+            }
+        }
+
+        await snapshotQueue;
+        await liveQueue;
+
+        if (liveFailed || journalDirty || vaultWorking) {
+            toast('Lock delayed · save pending');
+            return;
+        }
+
+        location.reload();
+
+    } finally {
+        workspaceLocking = false;
+        main.inert = false;
+    }
+}
 const livePanel=el('section','panel');livePanel.append(el('div','label','Security / unified workspace'),el('h2','','Workspace security'),el('p','small','One passphrase and one recovery key protect all data, including journal entries. Locking the workspace locks everything. Encrypted backups use the same credentials.'));let recoveryStatus=el('p','small');const refreshRecovery=()=>recoveryStatus.textContent=liveMeta.recovery?'Recovery key active':'No recovery key activated · generate one now';refreshRecovery();livePanel.append(recoveryStatus);
-let secretPending=null;function closeUnifiedRecovery(){secretPending?.fill(0);secretPending=null;$('recoveryOutput').value='';$('recoveryDialog').close()}
+let secretPending=null,recoveryCommitting=false;function closeUnifiedRecovery(){secretPending?.fill(0);secretPending=null;$('recoveryOutput').value='';$('recoveryDialog').close()}
 livePanel.append(btn('Generate recovery key',()=>{if(liveMeta.recovery&&!confirm('Replace recovery key? Older backups retain their original key.'))return;secretPending?.fill(0);secretPending=random(32);$('recoveryOutput').value=Array.from(secretPending,b=>b.toString(16).padStart(2,'0')).join('').match(/.{8}/g).join('-').toUpperCase();$('recoveryAcknowledged').checked=false;$('recoveryCommit').disabled=true;$('recoveryDialog').showModal()}));
-$('recoveryDownload').onclick=()=>{if(secretPending)downloadRaw($('recoveryOutput').value+'\n','habit-grid-workspace-recovery.txt')};$('recoveryCancel').onclick=closeUnifiedRecovery;$('recoveryDialog').addEventListener('cancel',closeUnifiedRecovery);
-$('recoveryCommit').onclick=async()=>{if(!secretPending||!$('recoveryAcknowledged').checked)return;let button=$('recoveryCommit');button.disabled=true;try{if(!await flushJournal())throw Error('Save journal first');await liveQueue;let previous=liveMeta;liveMeta={...liveMeta,recovery:await wrapLive(liveCryptoKey,await recoveryWrapper(secretPending),'HG-RECOVERY-v2')};await queueLive(snapshot());if(liveFailed){liveMeta=previous;throw Error('Unable to save recovery metadata')}if(handle){status('Recovery updated locally. Create a new linked encrypted file to distribute the updated credentials.');handle=null;epoch++;showLink();}closeUnifiedRecovery();refreshRecovery();toast('Recovery key activated · export a new encrypted backup')}catch(e){alert(e.message);button.disabled=false}};
+$('recoveryDownload').onclick=()=>{if(secretPending)downloadRaw($('recoveryOutput').value+'\n','habit-grid-workspace-recovery.txt')};$('recoveryCancel').onclick=()=>{if(!recoveryCommitting)closeUnifiedRecovery()};$('recoveryDialog').addEventListener('cancel',e=>{e.preventDefault();if(!recoveryCommitting)closeUnifiedRecovery()});
+$('recoveryCommit').onclick=async()=>{
+    if(!secretPending||!$('recoveryAcknowledged').checked||busy||workspaceLocking)return;
+    const button=$('recoveryCommit');
+    button.disabled=true;
+    recoveryCommitting=true;
+    $('recoveryCancel').disabled=true;
+    const secret=secretPending.slice();
+    busy=true;
+    const release=holdWorkspaceTransition();
+    try{
+        if(!await flushJournal())throw Error('Save journal first');
+        await snapshotQueue;
+        await liveQueue;
+        const next={...liveMeta,recovery:await wrapLive(liveCryptoKey,await recoveryWrapper(secret),'HG-RECOVERY-v2')};
+        const original=snapshot();
+        const saved=await queueLive(original,liveKeyName,liveCryptoKey,next,()=>{
+            if(snapshot()!==original||journalDirty||vaultWorking||livePending>1)throw Error('Workspace changed during recovery activation');
+        });
+        if(saved!==true)throw Error('Unable to save recovery metadata');
+        liveMeta=next;
+        if(handle){
+            status('Recovery updated locally. Create a new linked encrypted file to distribute the updated credentials.');
+            handle=null;baseline=null;blocked=false;epoch++;showLink();
+        }
+        closeUnifiedRecovery();
+        refreshRecovery();
+        toast('Recovery key activated · export a new encrypted backup');
+    }catch(e){alert(e.message);button.disabled=false}
+    finally{secret.fill(0);recoveryCommitting=false;$('recoveryCancel').disabled=false;release();busy=false}
+};
+
 livePanel.append(btn('Lock workspace',lockWorkspace));$('view-settings').prepend(livePanel);secureBackup.hidden=true;
-$('storageStatus').textContent='Encrypted workspace · unlocked';localSave();refreshJournal();
+const archivePanel=el('section','panel');
+archivePanel.append(el('h2','','Preserved workspaces'),el('p','small','Encrypted archives are retained when you replace a workspace. Keep their original passphrases or recovery keys. Download an archive before clearing browser data.'));
+const preservedArchiveList=el('div');
+archivePanel.append(preservedArchiveList);
+const archiveSnapshotInput=el('input');
+archiveSnapshotInput.type='file';
+archiveSnapshotInput.accept='.json,application/json';
+archiveSnapshotInput.hidden=true;
+const archiveSnapshotResults=el('div');
+archivePanel.append(
+    btn('Open archived snapshot collection',()=>archiveSnapshotInput.click()),
+    archiveSnapshotInput,
+    archiveSnapshotResults
+);
+archiveSnapshotInput.onchange=async()=>{
+    const file=archiveSnapshotInput.files[0];
+    archiveSnapshotInput.value='';
+    if(!file||busy||workspaceLocking)return;
+    const originalKey=liveCryptoKey;
+    try{
+        const plain=await decryptLive(parseLive(await readEncryptedFile(file)),originalKey);
+        const entries=decodeSnapshotCollection(plain);
+        if(originalKey!==liveCryptoKey||workspaceLinking||workspaceLocking)throw Error('Workspace changed; retry');
+        if(!entries.every(x=>valid(JSON.parse(x.raw))))throw Error('Invalid snapshot workspace');
+        archiveSnapshotResults.replaceChildren();
+        for(const x of entries){
+            const row=el('div','backup-row');
+            row.append(el('span','small',new Date(x.date).toLocaleString()+' · '+x.reason),
+                btn('Download workspace',()=>downloadSnapshot(x)));
+            archiveSnapshotResults.append(row);
+        }
+        if(!entries.length)archiveSnapshotResults.textContent='Collection is empty.';
+    }catch(e){
+        archiveSnapshotResults.textContent='Unable to open collection. Unlock its original workspace first. '+e.message;
+    }
+};
+$('view-settings').append(archivePanel);
+function refreshPreservedArchives(){
+    renderPreservedArchives(preservedArchiveList);
+    archiveSnapshotResults.replaceChildren();
+}
+refreshPreservedArchives();
+
+$('storageStatus').textContent =
+    'Initializing encrypted workspace…';
+
+const initialSaveSucceeded = startupReplacingWorkspace
+    ? await queueLive(JSON.stringify(data), liveKeyName, liveCryptoKey, liveMeta, null, startupArchiveKey)
+    : await localSave();
+
+if (initialSaveSucceeded !== true) {
+    throw Error(
+        'Initial encrypted workspace save failed. ' +
+        'Reload the application before continuing.'
+    );
+}
+
+if (startupReplacingWorkspace) {
+    if (liveFailed) throw Error(
+        'Workspace committed; recovery cleanup pending. Reload to retry.'
+    );
+    liveSnaps = [];
+    startupArchiveKey = null;
+    startupReplacingWorkspace = false;
+}
+
+liveInitial = null;
+refreshJournal();
+
+document.querySelector('main').style.display = '';
 
 })().catch(e=>{console.error(e);alert("Application initialization failed: "+e.message)});
 </script></body></html>

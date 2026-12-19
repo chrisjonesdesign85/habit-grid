@@ -8,11 +8,11 @@ const storage = new Map();
 const status = {textContent: ''};
 let failWrite = false;
 const context = vm.createContext({crypto:webcrypto, TextEncoder, TextDecoder, Uint8Array, btoa, atob,
-  localStorage:{setItem(k,v){if(failWrite) throw Error('Simulated storage failure');storage.set(k,v)}},
+  localStorage:{setItem(k,v){if(failWrite) throw Error('Simulated storage failure');storage.set(k,v)},getItem(k){return storage.get(k)??null}},
   document:{getElementById(){return status}}});
 const source = readFileSync(resolve(__dirname,'../../src/js/security/workspace-crypto.js'),'utf8');
 const api = vm.runInContext(source + `\n({random,deriveLive,wrapLive,unwrapLive,passwordMeta,recoveryWrapper,recoveryBytes,parseLive,metadata,decryptLive,sealLive,openLive,queueLive,b64live,un64live,
-  configure(key,meta){liveCryptoKey=key;liveMeta=meta}, state(){return {pending:livePending,failed:liveFailed,linkMeta}}})`,context);
+  configure(key,meta){liveCryptoKey=key;liveMeta=meta}, state(){return {pending:livePending,failed:liveFailed,linkMeta}}, setRevision(value){liveStorageRevision=value}})`,context);
 let key, meta, envelope, recovery, secret;
 const pass='synthetic test passphrase only';
 const plain=JSON.stringify({journal:'SYNTHETIC_PRIVATE_MARKER', habits:[1,2,3], unicode:'日本語 🌱'});
@@ -59,4 +59,40 @@ test('save queue returns false after storage failure', async () => {
     }
 
     await api.queueLive(plain);
+});
+test('missing or malformed password wrapper is rejected before derivation', () => {
+    for (const password of [null, {}, {iv:envelope.iv, wrapped:'x'}, {iv:envelope.iv, wrapped:'!'.repeat(64)}]) {
+        assert.throws(() => api.parseLive(JSON.stringify({...envelope,password})), /Not a supported/);
+    }
+});
+test('invalid recovery wrapper rejects rather than silently dropping recovery', () => {
+    assert.throws(() => api.parseLive(JSON.stringify({...envelope,recovery:null})), /Not a supported/);
+});
+test('malformed or undersized ciphertext is rejected', () => {
+    for (const ciphertext of ['', 'AAAA', '!'.repeat(24), 'A'.repeat(25)]) {
+        assert.throws(() => api.parseLive(JSON.stringify({...envelope,ciphertext})), /Not a supported/);
+    }
+});
+test('cross-workspace open requires explicit permission and correct supplied passphrase', async () => {
+    const independentKey=await webcrypto.subtle.generateKey({name:'AES-GCM',length:256},true,['encrypt','decrypt']);
+    const independentMeta=await api.passwordMeta(independentKey,pass);
+    const raw=await api.sealLive(plain,independentKey,independentMeta);
+    await assert.rejects(api.openLive(raw,pass,false), /security settings differ/);
+    await assert.rejects(api.openLive(raw,'incorrect password',true));
+    assert.equal(await api.openLive(raw,pass,true),plain);
+    assert.equal(await api.decryptLive(envelope,key),plain);
+});
+
+test('stale browser revision refuses to overwrite another tab', async () => {
+    const record = storage.get('habit-grid-unified-v2');
+    const other = await api.sealLive('other tab content');
+    storage.set('habit-grid-unified-v2', other);
+    try {
+        assert.equal(await api.queueLive(plain), false);
+        assert.equal(storage.get('habit-grid-unified-v2'), other);
+    } finally {
+        storage.set('habit-grid-unified-v2',record);
+        api.setRevision(record);
+        await api.queueLive(plain);
+    }
 });

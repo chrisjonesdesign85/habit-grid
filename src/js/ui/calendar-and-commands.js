@@ -1,8 +1,151 @@
 // Release 3.1: extensible calendar, local display settings and keyboard navigation.
-function normalizeCalendar(){current=Math.max(0,Math.min(current,keys.length-1));if(!keys.includes(selectedDate.slice(0,7)))selectedDate=keys[current]+'-01';if(!keys.includes(reviewDate.slice(0,7)))reviewDate=keys[current]+'-01';let last=months.at(-1),end=iso(new Date(last.getFullYear(),last.getMonth()+1,0));for(let id of ['objectiveDate','journalPicker','reviewDate','timeDate','lifeDate']){$(id).min=keys[0]+'-01';$(id).max=end;}let a=$('archiveMonth'),old=a.value;if(a.options.length!==keys.length){a.replaceChildren(...keys.map((k,i)=>{let o=el('option','',name(i));o.value=k;return o}));a.value=keys.includes(old)?old:keys[current]}let y=$('heatYear'),years=[...new Set(keys.map(k=>k.slice(0,4)))],chosen=y.value;if(y.options.length!==years.length){y.replaceChildren(...years.map(k=>{let o=el('option','',k);o.value=k;return o}));y.value=years.includes(chosen)?chosen:years.at(-1)}$('calendarRange').textContent=name(0)+' – '+name(keys.length-1);$('extendThrough').min=keys.at(-1);}
-$('extendCalendar').onclick=async()=>{let k=$('extendThrough').value;if(!/^\d{4}-\d{2}$/.test(k)||k<=keys.at(-1)||k>'2046-12')return toast('Choose a later month, through December 2046.');if(!await flushJournal())return toast('Save your journal before extending the calendar.');let last=months.at(-1),next=new Date(last.getFullYear(),last.getMonth()+1,1),template=data.months[keys.at(-1)].habits;while(iso(next).slice(0,7)<=k){let mk=iso(next).slice(0,7);data.months[mk]={habits:template.map(h=>({...h,log:{},start:mk+'-01'})),notes:{}};next=new Date(next.getFullYear(),next.getMonth()+1,1)}adoptCalendar(data);save();render();toast('Calendar extended through '+k)};
-const widgetOptions=[['metrics','Monthly performance'],['overviewSummary','Today’s summary']];let widgetPrefs={};try{widgetPrefs=JSON.parse(localStorage.getItem('habit-grid-widgets')||'{}')||{}}catch{};for(let [id,label] of widgetOptions){let l=el('label'),c=el('input');c.type='checkbox';c.checked=widgetPrefs[id]!==false;$(id).hidden=!c.checked;c.onchange=()=>{widgetPrefs[id]=c.checked;$(id).hidden=!c.checked;try{localStorage.setItem('habit-grid-widgets',JSON.stringify(widgetPrefs))}catch{toast('Display setting could not be persisted')}};l.append(c,document.createTextNode(label));$('widgetPrefs').append(l)}
-const commands=[...moduleNames.map(([id,num,label])=>[label,()=>showView(id)]),['Export JSON backup',()=>$('export').click()],['Sync now',()=>$('syncNow').click()],['Go to current month',()=>{let i=keys.indexOf(todayISO().slice(0,7));if(i>=0)switchMonth(i)}],['Create local snapshot',()=>{takeSnapshot('Manual');toast('Snapshot requested')}]];
-function filterCommands(){let q=$('commandSearch').value.toLowerCase();$('commandResults').replaceChildren(...commands.filter(([n])=>n.toLowerCase().includes(q)).map(([n,fn])=>btn(n,()=>{$('commandDialog').close();fn()})));}function openCommands(){if(document.querySelector('dialog[open]'))return;$('commandSearch').value='';filterCommands();$('commandDialog').showModal();$('commandSearch').focus()};$('openCommands').onclick=openCommands;$('closeCommands').onclick=()=>$('commandDialog').close();$('commandSearch').oninput=filterCommands;$('commandSearch').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('commandResults').querySelector('button')?.click()}if(e.key==='ArrowDown'){e.preventDefault();$('commandResults').querySelector('button')?.focus()}};document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();openCommands()}});
-function closeWelcome(){ $('welcomeDialog').close();try{localStorage.setItem('habit-grid-welcomed','1')}catch{}}$('welcomeClose').onclick=closeWelcome;$('welcomeHabits').onclick=()=>{closeWelcome();showView('habits')};$('welcomeSettings').onclick=()=>{closeWelcome();showView('settings')};$('showWelcome').onclick=()=>$('welcomeDialog').showModal();try{if(!localStorage.getItem('habit-grid-welcomed')&&!localStorage.getItem(KEY))$('welcomeDialog').showModal()}catch{}
+function prepareCalendarSelection(calendar, index, selected, review) {
+  const nextCurrent = Math.max(0, Math.min(index, calendar.length - 1));
 
+  return {
+    current: nextCurrent,
+
+    selectedDate: calendar.includes(selected.slice(0, 7))
+      ? selected
+      : calendar[nextCurrent] + "-01",
+
+    reviewDate: calendar.includes(review.slice(0, 7))
+      ? review
+      : calendar[nextCurrent] + "-01",
+  };
+}
+
+function normalizeCalendar() {
+  const selection = prepareCalendarSelection(
+    keys,
+    current,
+    selectedDate,
+    reviewDate,
+  );
+
+  current = selection.current;
+  selectedDate = selection.selectedDate;
+  reviewDate = selection.reviewDate;
+
+  updateCalendarControls();
+}
+
+function updateCalendarControls() {
+  const last = months.at(-1);
+
+  const end = iso(new Date(last.getFullYear(), last.getMonth() + 1, 0));
+
+  for (const id of [
+    "objectiveDate",
+    "journalPicker",
+    "reviewDate",
+    "timeDate",
+    "lifeDate",
+  ]) {
+    $(id).min = keys[0] + "-01";
+    $(id).max = end;
+  }
+
+  const a = $("archiveMonth");
+  const old = a.value;
+
+  if (a.options.length !== keys.length) {
+    a.replaceChildren(
+      ...keys.map((k, i) => {
+        const o = el("option", "", name(i));
+
+        o.value = k;
+
+        return o;
+      }),
+    );
+
+    a.value = keys.includes(old) ? old : keys[current];
+  }
+
+  const y = $("heatYear");
+
+  const years = [...new Set(keys.map((k) => k.slice(0, 4)))];
+
+  const chosen = y.value;
+
+  if (y.options.length !== years.length) {
+    y.replaceChildren(
+      ...years.map((k) => {
+        const o = el("option", "", k);
+
+        o.value = k;
+
+        return o;
+      }),
+    );
+
+    y.value = years.includes(chosen) ? chosen : years.at(-1);
+  }
+
+  $("calendarRange").textContent = name(0) + " – " + name(keys.length - 1);
+
+  $("extendThrough").min = keys.at(-1);
+}
+function filterCommands() {
+  let q = $("commandSearch").value.toLowerCase();
+  $("commandResults").replaceChildren(
+    ...commands
+      .filter(([n]) => n.toLowerCase().includes(q))
+      .map(([n, fn]) =>
+        btn(n, () => {
+          $("commandDialog").close();
+          fn();
+        }),
+      ),
+  );
+}
+function openCommands() {
+  if (document.querySelector("dialog[open]")) return;
+  $("commandSearch").value = "";
+  filterCommands();
+  $("commandDialog").showModal();
+  $("commandSearch").focus();
+}
+$("openCommands").onclick = openCommands;
+$("closeCommands").onclick = () => $("commandDialog").close();
+$("commandSearch").oninput = filterCommands;
+$("commandSearch").onkeydown = (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    $("commandResults").querySelector("button")?.click();
+  }
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    $("commandResults").querySelector("button")?.focus();
+  }
+};
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openCommands();
+  }
+});
+function closeWelcome() {
+  $("welcomeDialog").close();
+  try {
+    localStorage.setItem("habit-grid-welcomed", "1");
+  } catch {}
+}
+$("welcomeClose").onclick = closeWelcome;
+$("welcomeHabits").onclick = () => {
+  closeWelcome();
+  showView("habits");
+};
+$("welcomeSettings").onclick = () => {
+  closeWelcome();
+  showView("settings");
+};
+$("showWelcome").onclick = () => $("welcomeDialog").showModal();
+try {
+  if (
+    !localStorage.getItem("habit-grid-welcomed") &&
+    !localStorage.getItem(KEY)
+  )
+    $("welcomeDialog").showModal();
+} catch {}
