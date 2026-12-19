@@ -1,7 +1,14 @@
 # Browser regression testing
 
-From the repository root, create package.json with `npm init -y` only if absent. Install `npm install --save-dev @playwright/test`, then `npx playwright install chromium firefox webkit`. Build with `python tools/build.py`. Run `npx playwright test --project=chromium`, then `npx playwright test` for all three engines.
+From the repository root, install the exact locked development dependencies:
 
-The suite serves dist over loopback port 8765; close any other server on that port first. Browser contexts are isolated and use synthetic credentials and data. It does not use your actual workspace, Google Drive or browser profile. Fixed calendar date is December 15, 2026 UTC. The test suite is a development-only dependency. Add node_modules/, playwright-report/, and test-results/ to .gitignore if absent. Commit package.json, package-lock.json, playwright.config.cjs, tests/browser/workspace.spec.cjs, and this document.
+    npm ci
+    npx playwright install chromium firefox webkit
+    npm run build
+    npm run test:browser
 
-Five scenarios per engine: creation and wrong password rejection, navigation and theme persistence, habit creation persistence, journal autosave and lock, recovery key download and password reset. This suite uses HTTP localhost, not file://; direct file launching, live Drive linking and actual idle timeout remain separate manual tests. Browser execution was not verified in the packaging environment; run Chromium first and inspect any failures before committing. Existing Python suites are unchanged.
+To run Chromium only: npx playwright test --project=chromium
+
+The suite serves dist over loopback port 8765, so close any server using that port first. Browser contexts are isolated and use synthetic credentials and data; they do not connect to your actual Google Drive. The build fixes the synthetic calendar date for browser fixtures to December 15, 2026 UTC where applicable.
+
+Build 06.47 has 17 scenarios across three browser projects (51 executions), covering workspace creation/unlock, incorrect passwords, navigation, theme, habit and journal persistence, recovery keys, credential changes, snapshot and archive integrity, invalid imports, interrupted replacement, and failed storage operations. The project owner reported all 51 passed on Windows. Browser executable availability in the Linux packaging environment was insufficient to repeat the browser suite there. See release-acceptance.md for evidence and separate real-device checks.

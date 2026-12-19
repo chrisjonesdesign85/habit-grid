@@ -30,3 +30,13 @@ node_modules/
 test-results/
 playwright-report/
 playwright/.cache/
+
+# Required application source
+!src/js/ui/dashboard-and-backups.js
+
+# Development dependency manifests
+!/package.json
+!/package-lock.json
+
+# Synthetic test fixtures
+!tests/fixtures/**/*.json

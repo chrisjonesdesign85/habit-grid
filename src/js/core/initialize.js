@@ -1,4 +1,4 @@
-setInterval(checkIdle,1000);document.addEventListener('visibilitychange',()=>{if(document.hidden&&journalDirty)flushJournal();checkIdle()});showView('overview');
+setInterval(checkIdle,1000);document.addEventListener('visibilitychange',()=>{if(document.hidden&&journalDirty&&!workspaceLinking&&!workspaceLocking)flushJournal();checkIdle()});showView('overview');
 
 render();
 updateOverview();
